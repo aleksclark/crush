@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/crush/internal/commandpolicy"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/plugin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -48,6 +49,34 @@ func TestWorkspaceAndChildConfigCannotSelectPolicy(t *testing.T) {
 	for _, command := range []string{"curl --version", "CRUSH_COMMAND_POLICY=crush.json curl --version", "permissions allowed_commands curl; curl --version"} {
 		input, _ := json.Marshal(tools.BashParams{Command: command})
 		resp, err := tool.Run(ctx, fantasy.ToolCall{ID: "policy", Name: "bash", Input: string(input)})
+		require.NoError(t, err)
+		require.Contains(t, resp.Content, "not allowed for security reasons")
+	}
+}
+
+func TestParentAndSubagentUseCapturedPolicy(t *testing.T) {
+	t.Parallel()
+	policy, err := commandpolicy.Parse(strings.NewReader(`{"allowed_commands":["curl"]}`))
+	require.NoError(t, err)
+	cfg := &config.Config{Options: &config.Options{Attribution: &config.Attribution{}}}
+	store := config.NewTestStore(cfg)
+	c := &coordinator{cfg: store, permissions: permission.NewPermissionService(t.TempDir(), true, nil), commandPolicy: policy, pluginApp: &plugin.App{}}
+	agentCfg := config.Agent{AllowedTools: []string{"bash"}}
+	for _, build := range []func(context.Context, config.Agent) ([]fantasy.AgentTool, error){
+		func(ctx context.Context, a config.Agent) ([]fantasy.AgentTool, error) {
+			return c.buildTools(ctx, a, false)
+		},
+		c.buildSubAgentTools,
+	} {
+		// A caller context carrying a different policy must not replace the
+		// coordinator's startup snapshot when tools are rebuilt.
+		rebuilt, err := build(commandpolicy.WithContext(t.Context(), commandpolicy.Policy{}), agentCfg)
+		require.NoError(t, err)
+		require.Len(t, rebuilt, 1)
+		require.NotContains(t, rebuilt[0].Info().Description, "chrome, curl,")
+		require.Contains(t, rebuilt[0].Info().Description, "wget")
+		input, _ := json.Marshal(tools.BashParams{Command: "wget --version"})
+		resp, err := rebuilt[0].Run(context.WithValue(t.Context(), tools.SessionIDContextKey, "policy-parent"), fantasy.ToolCall{ID: "policy", Name: "bash", Input: string(input)})
 		require.NoError(t, err)
 		require.Contains(t, resp.Content, "not allowed for security reasons")
 	}

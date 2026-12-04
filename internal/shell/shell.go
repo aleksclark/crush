@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -186,6 +187,18 @@ func (s *Shell) SetBlockFuncs(blockFuncs []BlockFunc) {
 	s.blockFuncs = blockFuncs
 }
 
+// commandBase matches Windows executable spelling without treating suffixes or
+// case as alternate policy identities. Unix names remain case sensitive.
+func commandBase(command string) string {
+	name := filepath.Base(command)
+	if runtime.GOOS == "windows" {
+		name = strings.ToLower(name)
+		name = strings.TrimSuffix(name, ".exe")
+		name = strings.TrimSuffix(name, ".com")
+	}
+	return name
+}
+
 // CommandsBlocker creates a BlockFunc that blocks exact command matches
 func CommandsBlocker(cmds []string) BlockFunc {
 	bannedSet := make(map[string]struct{})
@@ -197,7 +210,7 @@ func CommandsBlocker(cmds []string) BlockFunc {
 		if len(args) == 0 {
 			return false
 		}
-		_, ok := bannedSet[filepath.Base(args[0])]
+		_, ok := bannedSet[commandBase(args[0])]
 		return ok
 	}
 }
@@ -205,7 +218,7 @@ func CommandsBlocker(cmds []string) BlockFunc {
 // ArgumentsBlocker creates a BlockFunc that blocks specific subcommand
 func ArgumentsBlocker(cmd string, args []string, flags []string) BlockFunc {
 	return func(parts []string) bool {
-		if len(parts) == 0 || filepath.Base(parts[0]) != cmd {
+		if len(parts) == 0 || commandBase(parts[0]) != cmd {
 			return false
 		}
 

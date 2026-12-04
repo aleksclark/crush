@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,9 @@ import (
 )
 
 func TestCommandPolicyExecution(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("actual POSIX curl/source/symlink execution covered on Linux and macOS")
+	}
 	curl, err := exec.LookPath("curl")
 	require.NoError(t, err, "actual curl required for execution tests")
 	var requests atomic.Int32

@@ -43,7 +43,9 @@ func TestUntrustedFileFailsClosed(t *testing.T) {
 	_, err = Load("policy.json")
 	require.Error(t, err)
 	link := path + ".link"
-	require.NoError(t, os.Symlink(path, link))
+	if err := os.Symlink(path, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
 	_, err = Load(link)
 	require.Error(t, err)
 }
