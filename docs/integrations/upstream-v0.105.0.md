@@ -1,7 +1,8 @@
 # Upstream v0.105.0 integration
 
 This branch merges the stable Charm release v0.105.0
-(`fc23187b52e47cfd373922cf79c1f9cbffe23235`) into fork base
+(commit `b4d24ca9f82ed347d2cb09c00ccc68e078b7d928`, annotated tag object
+`fc23187b52e47cfd373922cf79c1f9cbffe23235`) into fork base
 `0361b4f9c82d35925535b9cb810ff29e7877724e`, preserving both parents.
 Before the merge the release was 802 commits ahead and the fork 96 commits ahead.
 
