@@ -13,7 +13,7 @@ import (
 func TestPolicyValidation(t *testing.T) {
 	t.Parallel()
 	for _, input := range []string{`null`, `[]`, `{"allowed_commands":null}`, `{"allowed_commands":["*"]}`, `{"allowed_commands":["/usr/bin/curl"]}`, `{"allowed_commands":["CURL"]}`, `{"allowed_commands":["unknown"]}`, `{"allowed_commands":["curl","curl"]}`, `{"allowed_commands":[],"allowed_commands":["curl"]}`, `{"extra":true}`, `{} {}`, `{"allowed_commands":[1]}`} {
-		t.Run(input, func(t *testing.T) { _, err := Parse(strings.NewReader(input)); require.Error(t, err) })
+		t.Run(input, func(t *testing.T) { t.Parallel(); _, err := Parse(strings.NewReader(input)); require.Error(t, err) })
 	}
 	for _, input := range []string{`{}`, `{"allowed_commands":[]}`, `{"allowed_commands":["curl"]}`} {
 		_, err := Parse(strings.NewReader(input))
