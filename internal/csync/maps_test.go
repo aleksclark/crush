@@ -768,3 +768,19 @@ func BenchmarkMap_ConcurrentReadWrite(b *testing.B) {
 		}
 	})
 }
+
+func TestMapSchemaAliasDoesNotCopyState(t *testing.T) {
+	t.Parallel()
+	m := NewMap[string, int]()
+	m.Set("existing", 42)
+	m.mu.Lock()
+	// Value interface satisfaction is required by jsonschema after it strips
+	// pointers; the promoted zero-size helper must not access the map mutex.
+	var _ interface{ JSONSchemaAlias() any } = Map[string, int]{}
+	alias := m.JSONSchemaAlias()
+	m.mu.Unlock()
+	require.Equal(t, map[string]int{}, alias)
+	value, ok := m.Get("existing")
+	require.True(t, ok)
+	require.Equal(t, 42, value)
+}

@@ -91,14 +91,9 @@ func TestInitCoderAgentInteractiveUpgradeKeepsBusyCoordinator(t *testing.T) {
 	require.Zero(t, existing.cancelCalls)
 }
 
-// TestInitCoderAgentUpgradeCancelsSupersededCoordinator: an interactive
-// upgrade of an idle headless coordinator cancels the old one before
-// the swap, so nothing it still has in flight keeps running through a
-// coordinator the app no longer references. The config here has no
-// coder agent, so initCoderAgent stops with an error right after the
-// cancel — the assertion is that the superseded coordinator was shut
-// down before any of that.
-func TestInitCoderAgentUpgradeCancelsSupersededCoordinator(t *testing.T) {
+// TestInitCoderAgentFailedUpgradeKeepsExistingCoordinator verifies that a
+// failed replacement leaves the old coordinator and its plugins usable.
+func TestInitCoderAgentFailedUpgradeKeepsExistingCoordinator(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 
@@ -110,7 +105,7 @@ func TestInitCoderAgentUpgradeCancelsSupersededCoordinator(t *testing.T) {
 	a := &App{AgentCoordinator: existing, agentInteractive: false, config: cfgStore}
 
 	require.Error(t, a.initCoderAgent(context.Background(), true))
-	require.Equal(t, 1, existing.cancelCalls)
+	require.Zero(t, existing.cancelCalls)
 	require.Same(t, existing, a.AgentCoordinator)
 }
 

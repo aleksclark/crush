@@ -35,9 +35,8 @@ boundary. Do not enable security-testing HTTP merely by merging this sync.
 - `go build ./...` and credential-isolated `go test ./...` passed.
 - Credential-isolated `go test -race ./...` passed.
 - Compatible golangci-lint and log-capitalization checks passed.
-- Plain `go vet ./...` reports the inherited upstream value-receiver lock-copy
-  warning in `internal/csync/maps.go:166`; its documented schema interface requires
-  a value receiver. Do not suppress or misrepresent this result.
+- Plain `go vet ./...` passes after applying the mutex-safe schema helper
+  prerequisite from baseline repair PR #12, with its regression tests.
 - All plugin modules passed unit tests and vet; race testing found ACP event
   channel closure and periodic scheduler publication races, fixed in the
   companion modules PR.

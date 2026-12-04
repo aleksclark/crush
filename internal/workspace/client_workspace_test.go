@@ -1728,3 +1728,12 @@ func TestClientWorkspace_GitBranchServerError(t *testing.T) {
 	_, err = ws.GitBranch(t.Context())
 	require.Error(t, err)
 }
+
+// TestRecreateArgsOmitsServerToken prevents transport credentials from entering tools.
+func TestRecreateArgsOmitsServerToken(t *testing.T) {
+	t.Setenv("CRUSH_SERVER_TOKEN", "transport-secret")
+	ws := NewClientWorkspace(nil, proto.Workspace{ID: "ws-1", Path: t.TempDir()})
+	for _, entry := range ws.recreateArgs().Env {
+		require.NotContains(t, entry, "transport-secret")
+	}
+}

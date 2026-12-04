@@ -907,10 +907,6 @@ func (app *App) initCoderAgent(ctx context.Context, interactive bool) error {
 		// check above covers the common case, but a channel push can
 		// start a run between the check and the swap, and nothing
 		// reaches the old coordinator afterwards).
-		app.AgentCoordinator.CancelAll()
-		if plugins, ok := app.AgentCoordinator.(interface{ StopPlugins() }); ok {
-			plugins.StopPlugins()
-		}
 	}
 	coderAgentCfg := app.config.Config().Agents[config.AgentCoder]
 	if coderAgentCfg.ID == "" {
@@ -935,8 +931,9 @@ func (app *App) initCoderAgent(ctx context.Context, interactive bool) error {
 		Interactive:  interactive,
 		ShellOwner:   app,
 
-		SessionRoots:  app.SessionRoots,
-		PluginContext: app.globalCtx,
+		SessionRoots:     app.SessionRoots,
+		PluginContext:    app.globalCtx,
+		DeferPluginStart: true,
 	})
 	if err != nil {
 		slog.Error("Failed to create coder agent", "err", err)
@@ -951,6 +948,15 @@ func (app *App) initCoderAgent(ctx context.Context, interactive bool) error {
 		if err := coord.SetMainAgent(config.AgentPlan); err != nil {
 			slog.Warn("Failed to start in plan mode", "error", err)
 		}
+	}
+	if old := app.AgentCoordinator; old != nil {
+		old.CancelAll()
+		if plugins, ok := old.(interface{ StopPlugins() }); ok {
+			plugins.StopPlugins()
+		}
+	}
+	if plugins, ok := coord.(interface{ StartPlugins(context.Context) }); ok {
+		plugins.StartPlugins(app.globalCtx)
 	}
 	app.AgentCoordinator = coord
 	app.agentInteractive = interactive

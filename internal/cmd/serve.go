@@ -10,6 +10,7 @@ import (
 
 	"charm.land/log/v2"
 	"github.com/charmbracelet/crush/internal/event"
+	"github.com/charmbracelet/crush/internal/permission"
 	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/spf13/cobra"
 )
@@ -59,12 +60,14 @@ crush serve --model claude-sonnet-4-20250514
 			return fmt.Errorf("serve command requires a local workspace")
 		}
 		app := appWs.App()
-		if err := app.InitCoderAgentNonInteractive(ctx); err != nil {
-			return err
-		}
-
 		if !app.Config().IsConfigured() {
 			return fmt.Errorf("no providers configured - please run 'crush' to set up a provider interactively")
+		}
+
+		// Establish the safe headless mode before any plugin accepts requests.
+		app.Permissions.SetPermissionMode(permission.PermissionModeYolo)
+		if err := app.InitCoderAgentNonInteractive(ctx); err != nil {
+			return err
 		}
 
 		if verbose {

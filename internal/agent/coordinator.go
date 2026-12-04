@@ -224,6 +224,8 @@ type coordinator struct {
 	settleMu sync.Mutex
 
 	pluginCancel           context.CancelFunc
+	pluginCtx              context.Context
+	pluginStart            sync.Once
 	pluginStop             sync.Once
 	pluginApp              *plugin.App
 	hooks                  []plugin.Hook
@@ -295,9 +297,10 @@ type CoordinatorOptions struct {
 	// Nil gives the coordinator its own.
 	SessionRoots *session.Roots
 	// PluginContext is the workspace lifetime, not an HTTP initialization request.
-	PluginContext context.Context
-	DBConn        *sql.DB
-	DBQueries     *db.Queries
+	PluginContext    context.Context
+	DeferPluginStart bool
+	DBConn           *sql.DB
+	DBQueries        *db.Queries
 }
 
 func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, error) {
@@ -341,6 +344,7 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 		pluginCtx = ctx
 	}
 	pluginCtx, c.pluginCancel = context.WithCancel(pluginCtx)
+	c.pluginCtx = pluginCtx
 	initialized := false
 	defer func() {
 		if !initialized {
@@ -422,14 +426,9 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 	c.mainAgent = agent
 	c.mainAgentName = config.AgentCoder
 	initialized = true
-	for _, hook := range c.hooks {
-		go func(h plugin.Hook) {
-			if err := h.Start(pluginCtx); err != nil {
-				slog.Error("Plugin hook failed", "name", h.Name(), "error", err)
-			}
-		}(hook)
+	if !opts.DeferPluginStart {
+		c.StartPlugins(pluginCtx)
 	}
-	go func() { <-pluginCtx.Done(); c.StopPlugins() }()
 	return c, nil
 }
 
@@ -2790,5 +2789,20 @@ func (c *coordinator) StopPlugins() {
 				slog.Warn("Failed to clean up plugins", "error", err)
 			}
 		}
+	})
+}
+
+// StartPlugins starts prepared hooks after any previous coordinator has stopped.
+func (c *coordinator) StartPlugins(ctx context.Context) {
+	ctx = c.pluginCtx
+	c.pluginStart.Do(func() {
+		for _, hook := range c.hooks {
+			go func(h plugin.Hook) {
+				if err := h.Start(ctx); err != nil {
+					slog.Error("Plugin hook failed", "name", h.Name(), "error", err)
+				}
+			}(hook)
+		}
+		go func() { <-ctx.Done(); c.StopPlugins() }()
 	})
 }
