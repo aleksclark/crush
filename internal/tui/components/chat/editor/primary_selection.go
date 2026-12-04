@@ -1,15 +1,19 @@
 package editor
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // readPrimarySelection reads text from the X11 PRIMARY selection (used for
 // middle-click paste on Linux). Returns empty string if not available.
 func readPrimarySelection() string {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
 	if runtime.GOOS != "linux" {
 		return ""
 	}
@@ -17,7 +21,7 @@ func readPrimarySelection() string {
 	// Try wl-paste for Wayland first.
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
 		if path, err := exec.LookPath("wl-paste"); err == nil {
-			cmd := exec.Command(path, "--no-newline", "--primary")
+			cmd := exec.CommandContext(ctx, path, "--no-newline", "--primary")
 			out, err := cmd.Output()
 			if err == nil {
 				return string(out)
@@ -27,7 +31,7 @@ func readPrimarySelection() string {
 
 	// Try xclip for X11.
 	if path, err := exec.LookPath("xclip"); err == nil {
-		cmd := exec.Command(path, "-selection", "primary", "-o")
+		cmd := exec.CommandContext(ctx, path, "-selection", "primary", "-o")
 		out, err := cmd.Output()
 		if err == nil {
 			return strings.TrimSuffix(string(out), "\n")
@@ -36,7 +40,7 @@ func readPrimarySelection() string {
 
 	// Fall back to xsel.
 	if path, err := exec.LookPath("xsel"); err == nil {
-		cmd := exec.Command(path, "--primary", "--output")
+		cmd := exec.CommandContext(ctx, path, "--primary", "--output")
 		out, err := cmd.Output()
 		if err == nil {
 			return strings.TrimSuffix(string(out), "\n")

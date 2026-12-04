@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -73,7 +74,7 @@ Extensions are Go modules that register themselves via init() functions.`,
   # Build with custom output path
   xcrush build --with ./my-extension --output ./crush-custom`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runBuild(flags)
+			return runBuild(cmd.Context(), flags)
 		},
 	}
 
@@ -87,7 +88,7 @@ Extensions are Go modules that register themselves via init() functions.`,
 	return cmd
 }
 
-func runBuild(flags *buildFlags) error {
+func runBuild(ctx context.Context, flags *buildFlags) error {
 	if len(flags.plugins) == 0 {
 		fmt.Println("No extensions specified. Building vanilla Crush...")
 	}
@@ -236,7 +237,7 @@ require (
 
 	// Run go mod tidy.
 	fmt.Println("Running go mod tidy...")
-	tidyCmd := exec.Command("go", "mod", "tidy")
+	tidyCmd := exec.CommandContext(ctx, "go", "mod", "tidy")
 	tidyCmd.Dir = tmpDir
 	tidyCmd.Stdout = os.Stdout
 	tidyCmd.Stderr = os.Stderr
@@ -260,7 +261,7 @@ require (
 	}
 	buildArgs = append(buildArgs, "-o", outputPath, ".")
 
-	buildCmd := exec.Command("go", buildArgs...)
+	buildCmd := exec.CommandContext(ctx, "go", buildArgs...)
 	buildCmd.Dir = tmpDir
 	buildCmd.Stdout = os.Stdout
 	buildCmd.Stderr = os.Stderr
