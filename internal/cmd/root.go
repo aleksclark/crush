@@ -56,6 +56,7 @@ var (
 )
 
 func init() {
+	rootCmd.PersistentFlags().String("command-policy", "", "Root-owned startup command policy file (local mode only)")
 	rootCmd.PersistentFlags().StringP("cwd", "c", "", "Current working directory")
 	rootCmd.PersistentFlags().StringP("data-dir", "D", "", "Custom crush data directory")
 	rootCmd.PersistentFlags().BoolP("debug", "d", false, "Debug")
@@ -86,9 +87,10 @@ func init() {
 }
 
 var rootCmd = &cobra.Command{
-	Use:   "crush",
-	Short: "A terminal-first AI assistant for software development",
-	Long:  "A glamorous, terminal-first AI assistant for software development and adjacent tasks",
+	Use:               "crush",
+	PersistentPreRunE: loadCommandPolicy,
+	Short:             "A terminal-first AI assistant for software development",
+	Long:              "A glamorous, terminal-first AI assistant for software development and adjacent tasks",
 	Example: `
 # Run in interactive mode
 crush

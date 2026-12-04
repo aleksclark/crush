@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -196,7 +197,7 @@ func CommandsBlocker(cmds []string) BlockFunc {
 		if len(args) == 0 {
 			return false
 		}
-		_, ok := bannedSet[args[0]]
+		_, ok := bannedSet[filepath.Base(args[0])]
 		return ok
 	}
 }
@@ -204,7 +205,7 @@ func CommandsBlocker(cmds []string) BlockFunc {
 // ArgumentsBlocker creates a BlockFunc that blocks specific subcommand
 func ArgumentsBlocker(cmd string, args []string, flags []string) BlockFunc {
 	return func(parts []string) bool {
-		if len(parts) == 0 || parts[0] != cmd {
+		if len(parts) == 0 || filepath.Base(parts[0]) != cmd {
 			return false
 		}
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -289,20 +290,14 @@ func withoutHerdrEnv(env []string) []string {
 // next handler in the chain.
 type execMiddleware = func(next interp.ExecHandlerFunc) interp.ExecHandlerFunc
 
-// standardHandlers returns the exec-handler middleware chain used by both
-// [Run] and [Shell]. Order matters:
-//  1. builtins first (so Crush's in-process jq wins over any PATH binary);
-//  2. script dispatch (shebang / binary / shell-source for path-prefixed
-//     argv[0], no-op for bare commands) — runs before the block list so
-//     that deny rules see the already-resolved argv of anything the
-//     script exec's rather than the outer path-prefixed wrapper;
-//  3. block list;
-//  4. optional Go coreutils (only when useGoCoreUtils is on).
+// standardHandlers checks deny rules before builtins and script dispatch, so
+// path-prefixed scripts cannot skip name restrictions. In-process shell source
+// inherits the same handlers. External interpreters are not sandboxed.
 func standardHandlers(blockFuncs []BlockFunc) []execMiddleware {
 	handlers := []execMiddleware{
+		blockHandler(blockFuncs),
 		builtinHandler(),
 		scriptDispatchHandler(blockFuncs),
-		blockHandler(blockFuncs),
 	}
 	if useGoCoreUtils && coreUtilsExecHandler != nil {
 		handlers = append(handlers, coreUtilsExecHandler)
@@ -338,9 +333,24 @@ func blockHandler(blockFuncs []BlockFunc) execMiddleware {
 			if len(args) == 0 {
 				return next(ctx, args)
 			}
-			for _, blockFunc := range blockFuncs {
-				if blockFunc(args) {
-					return fmt.Errorf("command is not allowed for security reasons: %q", args[0])
+			// Check both the spelling and the resolved symlink target. This is
+			// name-based defense in depth, not executable-content attestation.
+			candidates := [][]string{args}
+			if len(blockFuncs) > 0 {
+				hc := interp.HandlerCtx(ctx)
+				if resolved, err := interp.LookPathDir(hc.Dir, hc.Env, args[0]); err == nil {
+					if target, err := filepath.EvalSymlinks(resolved); err == nil {
+						normalized := slices.Clone(args)
+						normalized[0] = target
+						candidates = append(candidates, normalized)
+					}
+				}
+			}
+			for _, candidate := range candidates {
+				for _, blockFunc := range blockFuncs {
+					if blockFunc(candidate) {
+						return fmt.Errorf("command is not allowed for security reasons: %q", args[0])
+					}
 				}
 			}
 			return next(ctx, args)
