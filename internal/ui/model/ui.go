@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -17,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -25,8 +27,9 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/crush/internal/agent"
 	"github.com/charmbracelet/crush/internal/agent/hyper"
 	"github.com/charmbracelet/crush/internal/agent/notify"
 	agenttools "github.com/charmbracelet/crush/internal/agent/tools"
@@ -42,12 +45,13 @@ import (
 	"github.com/charmbracelet/crush/internal/lsp"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/permission"
+	"github.com/charmbracelet/crush/internal/pinentry"
 	"github.com/charmbracelet/crush/internal/pubsub"
 	"github.com/charmbracelet/crush/internal/question"
 	"github.com/charmbracelet/crush/internal/session"
 	"github.com/charmbracelet/crush/internal/skills"
+	"github.com/charmbracelet/crush/internal/sshaskpass"
 	"github.com/charmbracelet/crush/internal/stringext"
-	"github.com/charmbracelet/crush/internal/ui/anim"
 	"github.com/charmbracelet/crush/internal/ui/attachments"
 	"github.com/charmbracelet/crush/internal/ui/chat"
 	"github.com/charmbracelet/crush/internal/ui/common"
@@ -58,6 +62,7 @@ import (
 	"github.com/charmbracelet/crush/internal/ui/notification"
 	"github.com/charmbracelet/crush/internal/ui/styles"
 	"github.com/charmbracelet/crush/internal/ui/util"
+	"github.com/charmbracelet/crush/internal/usage"
 	"github.com/charmbracelet/crush/internal/version"
 	"github.com/charmbracelet/crush/internal/workspace"
 	"github.com/charmbracelet/crush/plugin"
@@ -82,6 +87,25 @@ const pasteColsThreshold = 1000
 
 // Session details panel max height.
 const sessionDetailsMaxHeight = 20
+
+// hyperCreditsPollInterval is how often the Hyper credits balance is
+// refreshed while no session is running.
+const hyperCreditsPollInterval = 60 * time.Second
+
+// gitBranchPollInterval is how often the workspace's checked-out branch is
+// re-read. A checkout emits no event Crush can subscribe to, so the branch
+// has to be polled to stay current.
+const gitBranchPollInterval = 5 * time.Second
+
+// gitBranchBlurredPollInterval replaces gitBranchPollInterval while the
+// terminal window is known to be unfocused. Each poll also wakes the TTL
+// backstop, which re-probes every workspace state and redraws, so an idle,
+// unfocused Crush polls rarely. The branch is read again on focus.
+const gitBranchBlurredPollInterval = 30 * time.Second
+
+// gitBranchFetchTimeout bounds one branch read. Locally this is a file
+// read; in client/server mode it is a request to the server.
+const gitBranchFetchTimeout = 10 * time.Second
 
 // TextareaMaxHeight is the maximum height of the prompt textarea.
 const TextareaMaxHeight = 15
@@ -114,6 +138,13 @@ const (
 	uiChat
 )
 
+type uiInputMode uint8
+
+const (
+	uiInputModeCode uiInputMode = iota
+	uiInputModePlan
+)
+
 type openEditorMsg struct {
 	Text string
 }
@@ -124,6 +155,9 @@ type shellResultMsg struct {
 	Output    string
 	ExitCode  int
 }
+
+// bangRun identifies a bang-mode shell command by the session it ran in.
+type bangRun struct{ sessionID, command string }
 
 // shellStreamMsg carries incremental output from a streaming shell command.
 type shellStreamMsg struct {
@@ -146,6 +180,13 @@ type (
 	// mcpStateChangedMsg is sent when there is a change in MCP client states.
 	mcpStateChangedMsg struct {
 		states map[string]mcp.ClientInfo
+	}
+	// skillsOverridesLoadedMsg carries the repository-scoped skill toggle
+	// sets after a workspace fetch so the sidebar and the toggles dialog
+	// can filter without blocking on workspace calls during render.
+	skillsOverridesLoadedMsg struct {
+		disabled map[string]bool
+		enabled  map[string]bool
 	}
 	// sendMessageMsg is sent to send a message.
 	// currently only used for mcp prompts.
@@ -171,12 +212,27 @@ type (
 	sessionFilesUpdatesMsg struct {
 		sessionFiles []SessionFile
 	}
+
 	// creditsUpdatedMsg is sent when the remaining Hyper credits have been
 	// fetched from the API. credits is nil when the team has hypercredit
 	// display disabled.
 	creditsUpdatedMsg struct {
 		credits *int
 	}
+
+	// hyperCreditsPollMsg is sent by the Hyper credits poll timer.
+	hyperCreditsPollMsg struct{}
+
+	// gitBranchUpdatedMsg carries the workspace's checked-out branch. branch
+	// is empty when the workspace is not a Git repository or HEAD is
+	// detached.
+	gitBranchUpdatedMsg struct {
+		branch string
+	}
+
+	// gitBranchPollMsg is sent by the git branch poll timer. gen is the
+	// poll generation the timer was armed for.
+	gitBranchPollMsg struct{ gen uint64 }
 )
 
 // UI represents the main user interface model.
@@ -184,6 +240,10 @@ type UI struct {
 	com          *common.Common
 	session      *session.Session
 	sessionFiles []SessionFile
+
+	// wheelRemainder carries the fractional part of scaled wheel deltas so
+	// scroll speeds below 1 still accumulate into whole lines over time.
+	wheelRemainder float64
 
 	// keeps track of read files while we don't have a session id
 	sessionFileReads []string
@@ -212,8 +272,43 @@ type UI struct {
 	// resolves to the same theme.
 	themeKey string
 
+	// userThemeSelected records that the user explicitly chose a theme
+	// during this session. It guards against provider-driven theme swaps
+	// discarding that choice, even in client/server mode where the
+	// config round-trip may not reflect the selection immediately.
+	userThemeSelected bool
+
+	// hostTheme tracks the theme a host application pushes through the
+	// server (see hosttheme.go).
+	hostTheme hostThemeState
+
 	focus uiFocusState
 	state uiState
+	mode  uiInputMode
+
+	// Frame memoization (see framecache.go). scrollOnlyUpdate is set by
+	// handlers that change nothing but the chat scroll position; frameDirty
+	// overrides it when a layout change happens in the same update.
+	frames           *frameCache
+	scrollOnlyUpdate bool
+	frameDirty       bool
+	frameSkipPut     bool
+	frameGCArmed     bool
+	// canvas is the screen buffer View draws into. It is reused across
+	// frames and only reallocated when the terminal size changes; Draw
+	// clears it before drawing anything.
+	canvas uv.ScreenBuffer
+	// planReadySessionID holds the session whose plan run emitted the
+	// plan-ready marker but has not been confirmed for execution yet. It
+	// lets the user reopen the handoff prompt after dismissing it.
+	planReadySessionID string
+	// modeSwitching is true while the async agent-model update kicked off
+	// by setInputMode is still in flight; sending is blocked meanwhile.
+	modeSwitching bool
+	// modeAdopted is set when mode follows a switch of the shared main
+	// agent that another client made (see followMainAgent), and cleared
+	// when this client switches.
+	modeAdopted bool
 
 	keyMap KeyMap
 	keyenh tea.KeyboardEnhancementsMsg
@@ -228,6 +323,11 @@ type UI struct {
 	bangMode     bool
 	bangWasEmpty bool // true when bang prompt became empty on last keystroke
 
+	// sessionLoad tracks the latest session load, so a superseded one is
+	// never applied and the nested transcripts it reads after the apply
+	// do not lose the events that arrive meanwhile.
+	sessionLoad sessionLoad
+
 	// pendingBangCommand holds a shell command that was issued before
 	// the session finished loading. The loadSessionMsg handler creates
 	// the pending UI item and starts execution once the chat list is
@@ -240,12 +340,23 @@ type UI struct {
 	// Escape works for bang commands the same way it does for agent runs.
 	bangCancel context.CancelFunc
 
+	// liveBangRuns counts the bang commands this UI ran, and so shows live,
+	// whose stored copy has not arrived yet. That copy is skipped so the
+	// command shows once; any other stored one, such as a command another
+	// client ran in the session, is shown.
+	liveBangRuns map[bangRun]int
+
 	header *header
 
 	// sendProgressBar instructs the TUI to send progress bar updates to the
 	// terminal.
 	sendProgressBar    bool
 	progressBarEnabled bool
+
+	// turnOutcome is the result of the last agent turn (done or error),
+	// reported to the terminal until the user has seen it. See
+	// trackTurnOutcome.
+	turnOutcome tea.ProgramState
 
 	// caps hold different terminal capabilities that we query for.
 	caps common.Capabilities
@@ -299,14 +410,39 @@ type UI struct {
 	lspRefreshQueued bool
 	lspCheckedAt     time.Time
 
-	// mcp
-	mcpStates map[string]mcp.ClientInfo
+	// mcpStates memoizes the workspace MCP state (a synchronous probe in
+	// client/server mode) and its off-thread refresh bookkeeping. MCP
+	// state_changed events refresh it off-thread with a TTL backstop and a
+	// retry loop while servers are starting; see mcp.go.
+	mcpStates        map[string]mcp.ClientInfo
+	mcpFetchInFlight bool
+	// mcpRefreshQueued records that a refresh was requested while a fetch
+	// was already in flight; applyMCPStates re-dispatches so the freshest
+	// state still lands.
+	mcpRefreshQueued bool
+	mcpCheckedAt     time.Time
+	// mcpStartingRetries counts the consecutive starting-state re-probes
+	// driving the retry loop's exponential backoff. Event-driven refreshes
+	// renew the budget; settled states reset it.
+	mcpStartingRetries int
 
 	// skills
 	skillStates []*skills.SkillState
+	// skillsDisabledOverrides mirrors the repository-scoped disabled set
+	// so the sidebar can filter without blocking on workspace calls.
+	skillsDisabledOverrides map[string]bool
+	// skillsEnabledOverrides mirrors the repository-scoped enabled set
+	// (config-disabled skills re-enabled for this repository).
+	skillsEnabledOverrides map[string]bool
+	// skillItems caches the sidebar's skill list; see skillStatusItems.
+	skillItems    []skillStatusItem
+	skillItemsCfg *config.Config
 
 	// sidebarLogo keeps a cached version of the sidebar sidebarLogo.
 	sidebarLogo string
+	// sidebarFiles memoizes the sidebar's modified files section, which
+	// renders every changed file; see sidebarFilesSection.
+	sidebarFiles sidebarFilesCache
 
 	// Sidebar scroll state for virtual scrolling.
 	sidebarOffset           int  // current scroll offset in lines
@@ -341,23 +477,22 @@ type UI struct {
 	pillsExpanded      bool
 	pillsAutoExpanded  bool
 	focusedPillSection pillSection
-	// promptQueue / promptQueueItems mirror the session's queued prompts.
-	// They are event-driven with a TTL backstop, fetched off-thread by
-	// dispatchPromptQueueRefresh (see workspace_cache.go); promptQueue is
-	// always len(promptQueueItems).
-	promptQueue          int
-	promptQueueItems     []string
+	// promptQueue is what the queue pill shows. Its server side is
+	// event-driven with a TTL backstop, fetched off-thread by
+	// dispatchPromptQueueRefresh (see workspace_cache.go).
+	promptQueue          promptQueue
 	promptQueueCheckedAt time.Time
 	promptQueueInFlight  bool
 	// promptQueueGen is bumped by every queue state transition; an
 	// in-flight fetch captures it at dispatch and its result is discarded
 	// if the generation has moved on (see workspace_cache.go).
 	promptQueueGen uint64
-	// agentBusyCache / yoloCache memoize the workspace busy and permission
-	// probes (synchronous HTTP round-trips in client/server mode). Reads
-	// never probe; refreshes happen off-thread (see workspace_cache.go).
+	// agentBusyCache / permModeCache memoize the workspace busy and
+	// permission-mode probes (synchronous HTTP round-trips in client/server
+	// mode). Reads never probe; refreshes happen off-thread (see
+	// workspace_cache.go).
 	agentBusyCache    ttlCache
-	yoloCache         ttlCache
+	permModeCache     modeTTLCache
 	busyFetchInFlight bool
 	// agentReady / agentModel memoize the coordinator readiness and
 	// selected model (AgentIsReady/AgentModel are synchronous HTTP GETs in
@@ -370,21 +505,94 @@ type UI struct {
 	// like promptQueueGen it lets a stale in-flight probe result be
 	// discarded and re-fetched instead of clobbering newer state.
 	busyFetchGen uint64
-	pillsView    string
+	// probedSessionBusy is the last busy probe of probedSession, covering
+	// runs this client did not start.
+	probedSession     string
+	probedSessionBusy bool
+	// backgroundJobs is how many background shells the agent had running
+	// for probedSession as of the last busy probe.
+	backgroundJobs int
+	pillsView      string
 
-	// Todo spinner
-	todoSpinner    spinner.Model
-	todoIsSpinning bool
+	// todoIsSpinning animates the in-progress todo icon in the pills. Its
+	// frame is derived from the shared animation clock; lastTodoSpinnerFrame
+	// is the frame the pills were last rendered with.
+	todoIsSpinning       bool
+	lastTodoSpinnerFrame int
+
+	// pending is the turn this client sent; the placeholder items in the
+	// chat are derived from it by syncPendingItem.
+	pending pendingTurn
+
+	// preThemeStyles stores the styles before a theme preview so we can revert.
+	preThemeStyles *styles.Styles
+
+	// program is the running Bubble Tea program, set via SetProgram. It is
+	// needed to release and restore the terminal when a terminal-based GPG
+	// pinentry dialog takes over the screen.
+	program *tea.Program
+
+	// resumeCommand brings Crush back after the terminal restarts, and
+	// quitting is set once the user quits so the terminal forgets it. See
+	// programResume.
+	resumeCommand []string
+	quitting      bool
+
+	// pinentryActive tracks whether the terminal is currently handed over
+	// to a pinentry dialog; pinentryTouchPending tracks the last
+	// touch state gpg reported, so repeated events do not re-show the hint.
+	pinentryActive       bool
+	pinentryTouchPending bool
+	// pinentryCtrlL tracks whether the active pinentry dialog is an
+	// ncurses flavor that repaints its UI on Ctrl-L.
+	pinentryCtrlL bool
+	// pinentryTermMu serializes terminal release/restore commands, which
+	// Bubble Tea runs on separate goroutines.
+	pinentryTermMu sync.Mutex
 
 	// mouse highlighting related state
 	lastClickTime time.Time
 	hoverX        int
 	hoverY        int
 
-	// hyperCredits is the remaining Hyper credits, updated after each prompt.
-	// It is nil when unknown, or when the team has hypercredit display
-	// disabled, and no balance is rendered in either case.
+	// subAgentsRunning is how many subagents were still working as of the
+	// last update. Counting them walks the whole transcript, and the header
+	// needs the number on every frame, so it is counted once per update
+	// rather than once per frame.
+	subAgentsRunning int
+
+	// animClock drives every spinner, in the transcript and the chrome.
+	animClock animClock
+
+	// hyperCredits is the remaining Hyper credits as last fetched from
+	// the /v1/credits endpoint. It is nil when no fetch has reported a
+	// balance yet, or when the team has hypercredit display disabled, and
+	// no balance is rendered in either case.
 	hyperCredits *int
+
+	// usageMeters is the quota the provider behind the current model last
+	// reported, unfiltered: which meters apply to the model in use is decided
+	// when drawing, so switching models narrows the display without a
+	// refetch. Empty until a fetch lands, and empty for providers that
+	// declare no report.
+	usageMeters []usage.Meter
+	// usageProvider is the provider usageMeters was fetched for. The pair is
+	// replaced together, so switching to a model on another provider never
+	// shows limits that do not apply to it.
+	usageProvider string
+
+	// gitBranch is the workspace's checked-out branch as of the last poll,
+	// empty when there is none to show. Reading it costs a file read
+	// locally and a request in client/server mode, so renders take it from
+	// here rather than asking the workspace per frame.
+	gitBranch string
+	// gitBranchPollGen is the generation of the live branch poll timer. A
+	// tick from an older generation belongs to a superseded timer and is
+	// dropped, so restarting the poll never runs two timers at once.
+	gitBranchPollGen uint64
+
+	// nerdFonts reports whether the terminal renders Nerd Font glyphs.
+	nerdFonts bool
 
 	// Prompt history for up/down navigation through previous messages.
 	promptHistory struct {
@@ -396,6 +604,17 @@ type UI struct {
 
 // New creates a new instance of the [UI] model.
 func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
+	// Read the live config on every lookup so a reload that changes a
+	// plugin's tool is picked up by the next render.
+	chat.CustomToolLookup = func(name string) (config.CustomToolConfig, bool) {
+		cfg := com.Config()
+		if cfg == nil {
+			return config.CustomToolConfig{}, false
+		}
+		t, ok := cfg.CustomTools[name]
+		return t, ok
+	}
+
 	// Editor components
 	ta := textarea.New()
 	ta.SetStyles(com.Styles.Editor.Textarea)
@@ -432,21 +651,9 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		com.Styles.Completions.Match,
 	)
 
-	todoSpinner := spinner.New(
-		spinner.WithSpinner(spinner.MiniDot),
-		spinner.WithStyle(com.Styles.Pills.TodoSpinner),
-	)
-
 	// Attachments component
 	attachments := attachments.New(
-		attachments.NewRenderer(
-			com.Styles.Attachments.Normal,
-			com.Styles.Attachments.Deleting,
-			com.Styles.Attachments.Image,
-			com.Styles.Attachments.Text,
-			com.Styles.Attachments.Skill,
-			com.Styles.Attachments.Remove,
-		),
+		attachments.NewRenderer(com.Styles.Attachments),
 		attachments.Keymap{
 			DeleteMode: keyMap.Editor.AttachmentDeleteMode,
 			DeleteAll:  keyMap.Editor.DeleteAllAttachments,
@@ -465,7 +672,7 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		header:              header,
 		completions:         comp,
 		attachments:         attachments,
-		todoSpinner:         todoSpinner,
+		frames:              newFrameCache(frameCacheTTL, frameCacheMaxEntries),
 		lspStates:           make(map[string]workspace.LSPClientInfo),
 		mcpStates:           make(map[string]mcp.ClientInfo),
 		notifyBackend:       notification.NoopBackend{},
@@ -481,13 +688,14 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 	// first model selection can correctly skip a redundant theme swap.
 	if cfg := com.Config(); cfg != nil {
 		ui.themeKey = styles.ThemeKeyForProvider(cfg.Models[config.SelectedModelTypeLarge].Provider)
+		ui.userThemeSelected = common.ThemeNameFromConfig(cfg) != ""
 	}
 
-	// Seed the yolo cache once at construction; afterwards it is kept
-	// fresh by write-through toggles and off-thread refreshes so Update
+	// Seed the permission-mode cache once at construction; afterwards it is
+	// kept fresh by write-through toggles and off-thread refreshes so Update
 	// and View never probe the workspace synchronously.
-	yolo := com.Workspace.PermissionSkipRequests()
-	ui.yoloCache.set(yolo)
+	permMode := com.Workspace.PermissionMode()
+	ui.permModeCache.set(permMode)
 
 	// Seed the memoized agent ready/model state the same way so the first
 	// frame renders the model info; the busy probe keeps it fresh
@@ -496,7 +704,13 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 		ui.agentReady = true
 		ui.agentModel = com.Workspace.AgentModel()
 	}
-	ui.setEditorPrompt(yolo)
+	ui.mode = uiInputModeCode
+	if ui.agentModel.Agent == config.AgentPlan {
+		// The workspace opened in plan mode (options.default_mode), or
+		// another client of a server workspace is planning.
+		ui.mode = uiInputModePlan
+	}
+	ui.setEditorPrompt(permMode)
 	ui.randomizePlaceholders()
 	ui.textarea.Placeholder = ui.readyPlaceholder
 	ui.status = status
@@ -509,7 +723,10 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 
 	desiredState := uiLanding
 	desiredFocus := uiFocusEditor
-	if !com.Config().IsConfigured() {
+	// Onboard while nothing can serve a request: that includes the case
+	// where every configured provider is waiting on a sign-in, so the
+	// picker still lists their models and selecting one opens the sign-in.
+	if com.Workspace.ShouldOnboard() || !com.Config().HasUsableSelection() {
 		desiredState = uiOnboarding
 	} else if n, _ := com.Workspace.ProjectNeedsInitialization(); n {
 		desiredState = uiInitialize
@@ -530,6 +747,14 @@ func New(com *common.Common, initialSessionID string, continueLast bool) *UI {
 	return ui
 }
 
+// SetProgram gives the model a handle to the running Bubble Tea program.
+// It is used to release and restore the terminal when a terminal-based GPG
+// pinentry dialog takes over the screen. Must be called before the program
+// starts processing pinentry events.
+func (m *UI) SetProgram(program *tea.Program) {
+	m.program = program
+}
+
 // Init initializes the UI model.
 func (m *UI) Init() tea.Cmd {
 	var cmds []tea.Cmd
@@ -540,24 +765,57 @@ func (m *UI) Init() tea.Cmd {
 	}
 	// load the user commands async
 	cmds = append(cmds, m.loadCustomCommands())
-	// load prompt history async
-	cmds = append(cmds, m.loadPromptHistory())
 	// Prime the memoized LSP state off-thread.
 	if cmd := m.requestLSPRefresh(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
 	// load initial session if specified
-	if cmd := m.loadInitialSession(); cmd != nil {
-		cmds = append(cmds, cmd)
+	initialSession := m.loadInitialSession()
+	if initialSession != nil {
+		cmds = append(cmds, initialSession)
 	}
-	if m.com.IsHyper() {
-		cmds = append(cmds, m.fetchHyperCredits())
+	// loadSessionMsg reloads history for whichever session arrives, so
+	// doing it here too would be discarded — and with no session set yet
+	// it reads every user message in the database, which the pending
+	// session load then queues behind on the single connection.
+	if initialSession == nil {
+		cmds = append(cmds, m.loadPromptHistory())
 	}
+	// Prime the ChatGPT model catalog: a signed-in OpenAI provider
+	// whose catalog is missing (the fetch at login failed, or the
+	// credentials predate it) refills lazily, so the models dialog shows
+	// the subscription section as soon as it is opened.
+	cmds = append(cmds, m.updateAgentModelCmd(func() tea.Msg {
+		_ = m.com.Workspace.UpdateAgentModel(context.TODO())
+		return nil
+	}))
 	// Prime the memoized busy/permission state off-thread.
 	if cmd := m.dispatchBusyRefresh(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
-	cmds = append(cmds, m.checkPendingMCPAuth())
+	// The credits balance is shown from the first frame on, so fetch it
+	// right away and keep polling it while Crush sits idle. The poll runs
+	// for every provider: it is a no-op unless Hyper is selected.
+	if m.com.IsHyper() {
+		cmds = append(cmds, m.fetchHyperCredits())
+	}
+	// Same for a plan that reports its remaining quota: show it from the
+	// first frame and keep it fresh. The fetch is a no-op unless the current
+	// model's provider declares where to read it.
+	cmds = append(cmds, m.fetchUsage(), m.usageTicker())
+	// The branch is shown from the first frame on, so read it now and keep
+	// polling for checkouts made outside Crush.
+	cmds = append(cmds, m.fetchGitBranch(), m.gitBranchTicker())
+	cmds = append(cmds, detectNerdFonts(m.com.Config().Options.TUI))
+	cmds = append(cmds, m.hyperCreditsTicker())
+	// Prime the memoized MCP state off-thread. There is deliberately no
+	// wait for server-side MCP initialization: the init gate is
+	// process-local and only armed where mcp.Initialize runs (the server),
+	// so waiting here is a no-op in client/server mode. The retry loop and
+	// TTL backstop in mcp.go converge on the settled states instead.
+	if cmd := m.requestMCPRefresh(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -570,12 +828,15 @@ func (m *UI) loadInitialSession() tea.Cmd {
 	case m.initialSessionID != "":
 		return m.loadSession(m.initialSessionID)
 	case m.continueLastSession:
+		// The load is registered here, on the event loop; the command only
+		// finds out which session it is for.
+		ctx, seq := m.beginSessionLoad()
 		return func() tea.Msg {
-			sessions, err := m.com.Workspace.ListSessions(context.Background())
+			sessions, err := m.com.Workspace.ListSessions(ctx)
 			if err != nil || len(sessions) == 0 {
 				return nil
 			}
-			return m.loadSession(sessions[0].ID)()
+			return m.sessionLoadCmd(ctx, seq, sessions[0].ID)()
 		}
 	default:
 		return nil
@@ -697,6 +958,41 @@ func (m *UI) loadCustomCommands() tea.Cmd {
 	}
 }
 
+// scaledWheelLines converts a coalesced wheel delta into whole scroll lines
+// using the configured scroll speed multiplier. Fractional results below one
+// line are accumulated so sub-1 speeds still scroll over successive events.
+// A change of scroll direction drops the leftover fraction, matching the
+// wheel filter restarting its count on a direction flip.
+func (m *UI) scaledWheelLines(delta float64) int {
+	speed := config.DefaultScrollSpeed
+	if cfg := m.com.Config(); cfg != nil && cfg.Options != nil {
+		speed = cfg.Options.TUI.ScrollSpeedValue()
+	}
+	if m.wheelRemainder != 0 && (delta > 0) != (m.wheelRemainder > 0) {
+		m.wheelRemainder = 0
+	}
+	scaled := delta*speed + m.wheelRemainder
+	lines := int(scaled)
+	m.wheelRemainder = scaled - float64(lines)
+	return lines
+}
+
+// applyChatScroll scrolls the chat by lines and, if the selection is then
+// outside the viewport, moves it to the nearest visible edge. The selection
+// is moved rather than scrolled to so a large coalesced delta is applied in
+// full instead of being rewound to the selected item.
+func (m *UI) applyChatScroll(lines int) {
+	m.chat.ScrollBy(lines)
+	if m.chat.SelectedItemInView() {
+		return
+	}
+	if lines > 0 && m.chat.AtBottom() {
+		m.chat.SelectLast()
+		return
+	}
+	m.chat.SelectNearestInView(lines < 0)
+}
+
 // loadMCPrompts loads the MCP prompts asynchronously.
 func (m *UI) loadMCPrompts() tea.Msg {
 	prompts, err := m.com.Workspace.ListMCPPrompts(context.Background())
@@ -713,8 +1009,10 @@ func (m *UI) loadMCPrompts() tea.Msg {
 // Update handles updates to the UI model.
 func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
+	m.beginFrameUpdate()
 	// Update terminal capabilities
 	m.caps.Update(msg)
+	m.trackTurnOutcome(msg)
 	switch msg := msg.(type) {
 	case tea.EnvMsg:
 		// Is this Windows Terminal?
@@ -727,11 +1025,26 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case uv.UnknownOscEvent:
 		m.updateNotificationBackend()
 	case tea.FocusMsg:
+		slowPoll := m.gitBranchPollDelay() == gitBranchBlurredPollInterval
 		m.notifyWindowFocused = true
+		if slowPoll {
+			// The branch poll slowed down while unfocused: catch up on
+			// checkouts made in the meantime and restart the poll at the
+			// regular interval, superseding the slow timer.
+			m.gitBranchPollGen++
+			cmds = append(cmds, m.fetchGitBranch(), m.gitBranchTicker())
+		}
 	case tea.BlurMsg:
 		m.notifyWindowFocused = false
+	case dialog.CollapseInlineMsg:
+		m.focusActiveInline(uiFocusMain)
 	case pubsub.Event[notify.Notification]:
 		if cmd := m.handleAgentNotification(msg.Payload); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case pubsub.Event[notify.RunComplete]:
+		m.endPendingTurn(msg.Payload.SessionID)
+		if cmd := m.handlePlanHandoff(msg.Payload); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	case busyStateMsg:
@@ -746,10 +1059,19 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// The coordinator model changed (selection, thinking, reasoning):
 		// re-fetch the memoized ready/model state off-thread.
 		m.invalidateBusyCaches()
+		m.invalidateSkillItems()
 		if cmd := m.dispatchBusyRefresh(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 	case agentRunSubmittedMsg:
+		// The fetch below shows the prompt if it was queued.
+		m.promptQueue.Settle(msg.pendingID)
+		if msg.err != nil {
+			// The run never started, so no terminal event is coming to
+			// retire its spinner.
+			m.endPendingTurn(msg.sessionID)
+			cmds = append(cmds, util.ReportError(msg.err))
+		}
 		// A prompt was just accepted (run started or enqueued): fetch the
 		// authoritative busy/queue state to confirm the optimistic values
 		// sendMessage wrote.
@@ -762,8 +1084,23 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 	case loadSessionMsg:
+		if msg.seq != m.sessionLoad.seq {
+			// A newer load (or leaving the session) superseded this one;
+			// applying it would show a session the user has moved away from.
+			break
+		}
 		if m.forceCompactMode {
 			m.isCompact = true
+		}
+		// Plan mode is scoped to the session it was enabled in: switching
+		// to another session falls back to code mode and drops any pending
+		// plan handoff. (Loading the session that was just created for the
+		// first plan-mode prompt is not a switch; the IDs match then.)
+		if m.session == nil || m.session.ID != msg.session.ID {
+			if cmd := m.resetPlanModeState(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			m.turnOutcome = ""
 		}
 		m.setState(uiChat, m.focus)
 		m.session = msg.session
@@ -775,8 +1112,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// session instead of a stale one.
 		m.invalidateBusyCaches()
 		m.invalidatePromptQueue()
-		m.promptQueue = 0
-		m.promptQueueItems = nil
+		m.promptQueue.Reset()
 		m.promptQueueCheckedAt = time.Time{}
 		if cmd := m.dispatchBusyRefresh(); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -785,15 +1121,13 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 		cmds = append(cmds, m.startLSPs(msg.lspFilePaths()))
-		msgs, err := m.com.Workspace.ListMessages(context.Background(), m.session.ID)
-		if err != nil {
-			cmds = append(cmds, util.ReportError(err))
-			break
-		}
-		if cmd := m.setSessionMessages(msgs); cmd != nil {
+		msgs := msg.messages
+		if cmd := m.setSessionMessagesWithBusy(msgs, msg.dispatchBusy); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
-		if cmd := m.restoreModelFromSession(msgs); cmd != nil {
+		// The nested agent transcripts are read now, after the transcript
+		// is up, and attached when they land.
+		if cmd := m.loadNestedTranscriptsCmd(msgs); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
 		if cmd := m.autoExpandPillsIfReasonable(); cmd != nil {
@@ -809,7 +1143,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// only start spinner if there is an in-progress todo
 			if m.isAgentBusy() {
 				m.todoIsSpinning = true
-				cmds = append(cmds, m.todoSpinner.Tick)
 			}
 			m.updateLayoutAndSize()
 		}
@@ -818,13 +1151,18 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, m.loadPromptHistory())
 		m.updateLayoutAndSize()
 
-	case sessionFilesUpdatesMsg:
-		m.sessionFiles = msg.sessionFiles
-		var paths []string
-		for _, f := range msg.sessionFiles {
-			paths = append(paths, f.LatestVersion.Path)
+	case nestedTranscriptsMsg:
+		if cmd := m.applyNestedTranscripts(msg); cmd != nil {
+			cmds = append(cmds, cmd)
 		}
-		cmds = append(cmds, m.startLSPs(paths))
+
+	case sessionFilesUpdatesMsg:
+		cmds = append(cmds, m.startLSPs(newSessionFilePaths(m.sessionFiles, msg.sessionFiles)))
+		m.sessionFiles = msg.sessionFiles
+
+	case modeSwitchedMsg:
+		m.modeSwitching = false
+		cmds = append(cmds, m.applyModeSwitch(msg)...)
 
 	case sendMessageMsg:
 		cmds = append(cmds, m.sendMessage(msg.Content, msg.Attachments...))
@@ -842,10 +1180,32 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 	case mcpStateChangedMsg:
-		m.mcpStates = msg.states
-		// Auto-open the MCP auth dialog if any servers need authentication.
-		if cmd := m.openMCPAuthDialog(); cmd != nil {
+		if dia := m.dialog.Dialog(dialog.MCPTogglesID); dia != nil {
+			if toggles, ok := dia.(*dialog.MCPToggles); ok {
+				for name, info := range msg.states {
+					toggles.SetItemStatus(name, mcpStatusText(info))
+				}
+			}
+		}
+		if channels, ok := m.dialog.Dialog(dialog.ChannelsID).(*dialog.Channels); ok {
+			channels.SetStates(msg.states)
+		}
+		cmds = append(cmds, m.applyMCPStates(msg)...)
+	case mcpStartingRetryMsg:
+		// A server was still connecting when the last fetch landed; re-probe
+		// so "starting..." converges without depending on state_changed
+		// events (which can be missed in client/server mode).
+		if cmd := m.requestMCPRefresh(); cmd != nil {
 			cmds = append(cmds, cmd)
+		}
+	case skillsOverridesLoadedMsg:
+		m.skillsDisabledOverrides = msg.disabled
+		m.skillsEnabledOverrides = msg.enabled
+		m.invalidateSkillItems()
+		if dia := m.dialog.Dialog(dialog.SkillsTogglesID); dia != nil {
+			if toggles, ok := dia.(*dialog.SkillToggles); ok {
+				toggles.SetItems(m.skillsTogglesList())
+			}
 		}
 	case mcpPromptsLoadedMsg:
 		m.mcpPrompts = msg.Prompts
@@ -879,10 +1239,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.session != nil && msg.Payload.ID == m.session.ID {
 			prevHasInProgress := hasInProgressTodo(m.session.Todos)
 			prevPillsHeight := m.pillsAreaHeight()
+			m.updateHyperCredits()
 			m.session = &msg.Payload
 			if !prevHasInProgress && hasInProgressTodo(m.session.Todos) {
 				m.todoIsSpinning = true
-				cmds = append(cmds, m.todoSpinner.Tick)
 			}
 			// The pills panel reserves vertical space that the chat area
 			// must yield. Recompute the layout whenever that footprint
@@ -905,6 +1265,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.Payload.SessionID != m.session.ID {
 			// This might be a child session message from an agent tool.
+			m.bufferChildSessionEvent(msg)
 			if cmd := m.handleChildSessionMessage(msg); cmd != nil {
 				cmds = append(cmds, cmd)
 			}
@@ -935,7 +1296,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// start the spinner if there is a new message
 		if hasInProgressTodo(m.session.Todos) && m.isAgentBusy() && !m.todoIsSpinning {
 			m.todoIsSpinning = true
-			cmds = append(cmds, m.todoSpinner.Tick)
 		}
 		// stop the spinner if the agent is not busy anymore
 		if m.todoIsSpinning && !m.isAgentBusy() {
@@ -958,13 +1318,25 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case pubsub.Event[skills.Event]:
 		m.skillStates = msg.Payload.States
+		m.invalidateSkillItems()
+	case pubsub.Event[agenttools.ToolProgress]:
+		if m.session == nil {
+			break
+		}
+		if msg.Payload.SessionID != "" && msg.Payload.SessionID != m.session.ID {
+			break
+		}
+		if item := m.chat.MessageItem(msg.Payload.ToolCallID); item != nil && item.ID() == msg.Payload.ToolCallID {
+			if live, ok := item.(chat.LiveOutputItem); ok && live.SetLiveOutput(msg.Payload.Output) {
+				if m.chat.Follow() {
+					m.chat.ScrollToBottom()
+				}
+			}
+		}
 	case pubsub.Event[mcp.Event]:
 		switch msg.Payload.Type {
 		case mcp.EventStateChanged:
-			return m, tea.Batch(
-				m.handleStateChanged(msg.Payload),
-				m.loadMCPrompts,
-			)
+			return m, tea.Batch(m.handleStateChanged(msg.Payload)...)
 		case mcp.EventToolRegistryChanged:
 			return m, m.updateAgentModelCmd(nil)
 		case mcp.EventPromptsListChanged:
@@ -973,8 +1345,16 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, handleMCPToolsEvent(m.com.Workspace, msg.Payload.Name)
 		case mcp.EventResourcesListChanged:
 			return m, handleMCPResourcesEvent(m.com.Workspace, msg.Payload.Name)
+		case mcp.EventChannelMessage:
+			return m, m.handleChannelMessage(msg.Payload)
 		}
 	case pubsub.Event[permission.PermissionRequest]:
+		// The server re-sends a pending request whenever a client reports
+		// its session; keep the dialog already showing it, so its scroll,
+		// diff mode, and selected button survive, and don't notify again.
+		if d, ok := m.dialog.Dialog(dialog.PermissionsID).(*dialog.Permissions); ok && d.RequestID() == msg.Payload.ID {
+			break
+		}
 		if cmd := m.openPermissionsDialog(msg.Payload); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -986,11 +1366,24 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case pubsub.Event[permission.PermissionNotification]:
 		m.handlePermissionNotification(msg.Payload)
+	case pubsub.Event[pinentry.Event]:
+		cmds = append(cmds, m.handlePinentryEvent(msg.Payload))
+	case pubsub.Event[pinentry.PromptRequest]:
+		cmds = append(cmds, m.openPinentryDialog(msg.Payload))
+	case pubsub.Event[pinentry.Notification]:
+		m.handlePinentryNotification(msg.Payload)
 	case pubsub.Event[question.Request]:
-		m.openBatchFormDialog(msg.Payload)
-		if cmd := m.chat.ScrollToBottomAndAnimate(); cmd != nil {
-			cmds = append(cmds, cmd)
+		// CRUSH_QUESTIONS_PIPED=1: another client (an editor Crush runs in)
+		// shows the questions and answers them, so this UI doesn't ask twice.
+		// Skip the scroll and notification too: the server re-sends a pending
+		// batch whenever a client reports its session, so both would repeat.
+		if piped, _ := strconv.ParseBool(os.Getenv("CRUSH_QUESTIONS_PIPED")); piped {
+			break
 		}
+		if !m.openBatchFormDialog(msg.Payload) {
+			break // a replay of the batch the form already shows
+		}
+		m.chat.ScrollToBottom()
 		if cmd := m.sendNotification(notification.Notification{
 			Title:   "Crush is waiting...",
 			Message: fmt.Sprintf("%d questions need your input", len(msg.Payload.Questions)),
@@ -999,6 +1392,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case pubsub.Event[question.Notification]:
 		m.handleQuestionNotification(msg.Payload)
+	case pubsub.Event[sshaskpass.PromptRequest]:
+		cmds = append(cmds, m.handleSSHPrompt(msg.Payload)...)
+	case pubsub.Event[sshaskpass.Notification]:
+		m.handleSSHNotification(msg.Payload)
 	case cancelTimerExpiredMsg:
 		m.isCanceling = false
 	case tea.TerminalVersionMsg:
@@ -1018,9 +1415,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.updateLayoutAndSize()
 		if m.state == uiChat && m.chat.Follow() {
-			if cmd := m.chat.ScrollToBottomAndAnimate(); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
+			m.chat.ScrollToBottom()
 		}
 	case tea.KeyboardEnhancementsMsg:
 		m.keyenh = msg
@@ -1054,12 +1449,22 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// Route clicks to inline editors that support mouse interaction.
 		if m.activeInline != nil {
+			if selectable, ok := m.activeInline.(dialog.MouseSelectableEditor); ok &&
+				selectable.HandleMouseDown(msg.X, msg.Y) {
+				return m, tea.Batch(cmds...)
+			}
 			if clickable, ok := m.activeInline.(dialog.MouseClickableEditor); ok {
 				if done, handled := clickable.HandleMouseClick(msg.X, msg.Y); handled {
 					if done {
+						prev := m.activeInline
 						m.activeInline = nil
 						m.textarea.Focus()
 						m.updateLayoutAndSize()
+						if cod, ok := prev.(dialog.CmdOnDone); ok {
+							if c := cod.PendingCmd(); c != nil {
+								cmds = append(cmds, c)
+							}
+						}
 					}
 					return m, tea.Batch(cmds...)
 				}
@@ -1075,7 +1480,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// editor layout area, above the textarea.
 		if m.activeInline == nil && msg.Button == uv.MouseLeft && len(m.attachments.List()) > 0 && msg.Y == m.layout.editor.Min.Y {
 			relX := msg.X - m.layout.editor.Min.X
-			if m.attachments.HandleClick(relX) {
+			if m.changeAttachments(func() bool { return m.attachments.HandleClick(relX) }) {
 				return m, tea.Batch(cmds...)
 			}
 		}
@@ -1114,6 +1519,10 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// Track hover position for inline editors.
 		if m.activeInline != nil {
+			if selectable, ok := m.activeInline.(dialog.MouseSelectableEditor); ok &&
+				selectable.HandleMouseDrag(msg.X, msg.Y) {
+				return m, tea.Batch(cmds...)
+			}
 			if m.hoverX != msg.X || m.hoverY != msg.Y {
 				m.hoverX = msg.X
 				m.hoverY = msg.Y
@@ -1137,27 +1546,18 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Skip chat edge-scrolling when an inline editor is
 			// active to prevent accidental scrolling while hovering
 			// over question forms or other inline components.
-			if m.activeInline != nil && m.focus == uiFocusEditor {
-				break
-			}
-			if msg.Y <= 0 {
-				if cmd := m.chat.ScrollByAndAnimate(-1); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
-				if !m.chat.SelectedItemInView() {
-					m.chat.SelectPrev()
-					if cmd := m.chat.ScrollToSelectedAndAnimate(); cmd != nil {
-						cmds = append(cmds, cmd)
+			if m.activeInline == nil || m.focus != uiFocusEditor {
+				if msg.Y <= 0 {
+					m.chat.ScrollBy(-1)
+					if !m.chat.SelectedItemInView() {
+						m.chat.SelectPrev()
+						m.chat.ScrollToSelected()
 					}
-				}
-			} else if msg.Y >= m.chat.Height()-1 {
-				if cmd := m.chat.ScrollByAndAnimate(1); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
-				if !m.chat.SelectedItemInView() {
-					m.chat.SelectNext()
-					if cmd := m.chat.ScrollToSelectedAndAnimate(); cmd != nil {
-						cmds = append(cmds, cmd)
+				} else if msg.Y >= m.chat.Height()-1 {
+					m.chat.ScrollBy(1)
+					if !m.chat.SelectedItemInView() {
+						m.chat.SelectNext()
+						m.chat.ScrollToSelected()
 					}
 				}
 			}
@@ -1176,8 +1576,19 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 
+		if m.activeInline != nil {
+			if selectable, ok := m.activeInline.(dialog.MouseSelectableEditor); ok {
+				if handled, cmd := selectable.HandleMouseRelease(msg.X, msg.Y); handled {
+					if cmd != nil {
+						cmds = append(cmds, cmd)
+					}
+					return m, tea.Batch(cmds...)
+				}
+			}
+		}
+
 		// End any in-progress textarea mouse selection.
-		if m.textareaMouseSelecting {
+		if m.activeInline == nil && m.textareaMouseSelecting {
 			m.textareaMouseSelecting = false
 			if handled, cmd := m.forwardMouseToTextarea(msg); handled {
 				cmds = append(cmds, cmd)
@@ -1217,15 +1628,15 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		}
 
-		// Otherwise handle mouse wheel for chat. Use the coalesced delta
-		// directly as the line count. Terminals like Ghostty send DeltaY=3
-		// per physical wheel tick (matching their native scrollback), while
-		// others send DeltaY=1.
+		// Otherwise handle mouse wheel for chat. The coalesced delta is
+		// scaled by the configured scroll speed before being used as the line
+		// count. Terminals like Ghostty send DeltaY=3 per physical wheel tick
+		// (matching their native scrollback), while others send DeltaY=1.
 		switch m.state {
 		case uiChat:
 			// When sidebar is focused, route wheel events to sidebar scrolling.
 			if m.focus == uiFocusSidebar {
-				lines := int(msg.DeltaY)
+				lines := m.scaledWheelLines(msg.DeltaY)
 				if lines != 0 {
 					m.sidebarOffset = max(0, min(m.sidebarOffset+lines, m.sidebarMaxOffsetVal))
 					m.sidebarScrollbarSeq++
@@ -1237,37 +1648,17 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if msg.DeltaX != 0 {
 				m.chat.ScrollSelectedShellHorizontal(int(msg.DeltaX))
 			}
-			lines := int(msg.DeltaY)
+			lines := m.scaledWheelLines(msg.DeltaY)
 			if lines == 0 {
 				break
 			}
-			if cmd := m.chat.ScrollByAndAnimate(lines); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-			if !m.chat.SelectedItemInView() {
-				if lines < 0 {
-					m.chat.SelectPrev()
-				} else if m.chat.AtBottom() {
-					m.chat.SelectLast()
-				} else {
-					m.chat.SelectNext()
-				}
-				if cmd := m.chat.ScrollToSelectedAndAnimate(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
-			}
+			m.markScrollOnly()
+			m.applyChatScroll(lines)
 		}
-	case anim.StepMsg:
-		if m.state == uiChat {
-			if cmd := m.chat.Animate(msg); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-			if m.chat.Follow() {
-				if cmd := m.chat.ScrollToBottomAndAnimate(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
-			}
-		}
+	case frameGCMsg:
+		m.handleFrameGC()
+	case animTickMsg:
+		m.handleAnimTick(msg)
 	case scrollbarHideMsg:
 		if m.state == uiChat {
 			m.chat.HideScrollbar(msg.seq)
@@ -1293,14 +1684,6 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.dialog.HasDialogs() {
 			// route to dialog
 			if cmd := m.handleDialogMsg(msg); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-		}
-		if m.state == uiChat && m.hasSession() && hasInProgressTodo(m.session.Todos) && m.todoIsSpinning {
-			var cmd tea.Cmd
-			m.todoSpinner, cmd = m.todoSpinner.Update(msg)
-			if cmd != nil {
-				m.renderPills()
 				cmds = append(cmds, cmd)
 			}
 		}
@@ -1331,9 +1714,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if item := m.chat.MessageItem(msg.PendingID); item != nil {
 			if shellItem, ok := item.(*chat.ShellItem); ok {
 				shellItem.AppendOutput(msg.Chunk)
-				if cmd := m.chat.ScrollToBottomAndAnimate(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.chat.ScrollToBottom()
 			}
 		}
 		// Continue draining the stream channel.
@@ -1360,9 +1741,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if item := m.chat.MessageItem(msg.PendingID); item != nil {
 				if shellItem, ok := item.(*chat.ShellItem); ok {
 					shellItem.Complete(msg.Output, msg.ExitCode)
-					if cmd := m.chat.ScrollToBottomAndAnimate(); cmd != nil {
-						cmds = append(cmds, cmd)
-					}
+					m.chat.ScrollToBottom()
 					completed = true
 				}
 			}
@@ -1370,9 +1749,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !completed {
 			item := chat.NewShellItem(m.com.Styles, msg.Command, msg.Output, msg.ExitCode)
 			m.chat.AppendMessages(item)
-			if cmd := m.chat.ScrollToBottomAndAnimate(); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
+			m.chat.ScrollToBottom()
 		}
 		cmds = append(cmds, m.loadPromptHistory())
 	case hyperRefreshDoneMsg:
@@ -1381,32 +1758,67 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case creditsUpdatedMsg:
 		m.hyperCredits = msg.credits
+	case hyperCreditsPollMsg:
+		// While a session runs every response refreshes the balance, so
+		// the poll only has to cover idle time. Re-arm it either way: the
+		// next poll may well land after the agent went idle again.
+		if m.com.IsHyper() && !m.isAgentBusy() {
+			cmds = append(cmds, m.fetchHyperCredits())
+		}
+		cmds = append(cmds, m.hyperCreditsTicker())
+	case usageUpdatedMsg:
+		m.usageMeters = msg.meters
+		m.usageProvider = msg.provider
+	case usagePollMsg:
+		// Quota moves as the plan is spent, which is during a session, so
+		// this is not skipped while the agent is busy: one small read per
+		// minute keeps the figures honest instead of stale until idle.
+		cmds = append(cmds, m.fetchUsage())
+		cmds = append(cmds, m.usageTicker())
+	case gitBranchUpdatedMsg:
+		m.gitBranch = msg.branch
+	case nerdFontsMsg:
+		m.nerdFonts = bool(msg)
+	case gitBranchPollMsg:
+		if cmd := m.handleGitBranchPoll(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case util.InfoMsg:
 		if msg.Type == util.InfoTypeError {
 			slog.Error("Error reported", "error", msg.Msg)
 		}
-		m.status.SetInfoMsg(msg)
-		ttl := msg.TTL
-		if ttl <= 0 {
-			ttl = DefaultStatusTTL
-		}
-		cmds = append(cmds, clearInfoMsgCmd(ttl))
+		cmds = append(cmds, m.status.Show(msg))
 	case app.UpdateAvailableMsg:
 		text := fmt.Sprintf("Crush update available: v%s → v%s.", msg.CurrentVersion, msg.LatestVersion)
 		if msg.IsDevelopment {
 			text = fmt.Sprintf("This is a development version of Crush. The latest version is v%s.", msg.LatestVersion)
 		}
-		ttl := 10 * time.Second
-		m.status.SetInfoMsg(util.InfoMsg{
+		cmds = append(cmds, m.status.Show(util.InfoMsg{
 			Type: util.InfoTypeUpdate,
 			Msg:  text,
-			TTL:  ttl,
-		})
-		cmds = append(cmds, clearInfoMsgCmd(ttl))
+			TTL:  10 * time.Second,
+		}))
 	case workspace.ConnectionEvent:
 		cmds = append(cmds, m.handleConnectionEvent(msg)...)
+	case workspace.HostThemeEvent:
+		if cmd := m.handleHostThemeEvent(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case hostThemeStylesMsg:
+		if cmd := m.handleHostThemeStyles(msg); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case transparencyToggledMsg:
+		// The user's choice wins over a host theme's override.
+		m.isTransparent = msg.transparent
+		m.hostTheme.transparent = false
+		status := "disabled"
+		if msg.transparent {
+			status = "enabled"
+		}
+		cmds = append(cmds, util.ReportInfo("Transparent background "+status))
 	case util.ClearStatusMsg:
-		m.status.ClearInfoMsg()
+		m.status.ClearInfoMsg(msg.Seq)
 	case completions.CompletionItemsLoadedMsg:
 		if m.completionsOpen {
 			m.completions.SetItems(msg.Files, msg.Resources)
@@ -1420,6 +1832,12 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case dialog.ActionMCPAuthStarted:
 		cmds = append(cmds, m.authenticateMCP(msg.Ctx, msg.Name))
 	case dialog.ActionMCPAuthComplete, dialog.ActionMCPAuthErrored:
+		// The OAuth flow finished server-side: refresh the memoized states
+		// so the sidebar reflects the outcome even when the state_changed
+		// event was missed.
+		if cmd := m.requestMCPRefresh(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 		if m.dialog.HasDialogs() {
 			if cmd := m.handleDialogMsg(msg); cmd != nil {
 				cmds = append(cmds, cmd)
@@ -1434,6 +1852,7 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	// This logic gets triggered on any message type, but should it?
+	prevPlaceholder := m.textarea.Placeholder
 	switch m.focus {
 	case uiFocusMain:
 	case uiFocusEditor:
@@ -1442,12 +1861,22 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.textarea.Placeholder = "Run a shell command"
 		} else if m.isAgentBusy() {
 			m.textarea.Placeholder = m.workingPlaceholder
+		} else if m.mode == uiInputModePlan {
+			m.textarea.Placeholder = "Let's plan"
 		} else {
 			m.textarea.Placeholder = m.readyPlaceholder
 		}
-		if !m.bangMode && m.yoloModeCached() {
-			m.textarea.Placeholder = "Yolo mode!"
+		if !m.bangMode && m.mode != uiInputModePlan {
+			switch m.permModeCached() {
+			case permission.PermissionModeYolo:
+				m.textarea.Placeholder = "Go crazy"
+			case permission.PermissionModeSysadmin:
+				m.textarea.Placeholder = "Sysadmin mode!"
+			}
 		}
+	}
+	if m.textarea.Placeholder != prevPlaceholder {
+		m.invalidateFrames()
 	}
 
 	// TTL backstop: schedule an off-thread re-probe for any memoized
@@ -1457,12 +1886,77 @@ func (m *UI) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	// at this point this can only handle [message.Attachment] message, and we
 	// should return all cmds anyway.
-	_ = m.attachments.Update(msg)
+	if _, isAttachment := msg.(message.Attachment); isAttachment && m.attachmentsLimitReached() {
+		max := m.currentModelMaxAttachments()
+		cmds = append(cmds, util.ReportWarn(fmt.Sprintf("Maximum attachment reached for this session (%d)", max)))
+	} else if m.changeAttachments(func() bool { return m.attachments.Update(msg) }) {
+		m.invalidateFrames()
+	}
+	// Any update may have put a spinner on screen (new message, tool update,
+	// scroll, session load); make sure the clock is running. This is the
+	// sole place the clock is armed so a tick never sits inside a caller's
+	// tea.Sequence.
+	m.subAgentsRunning = m.runningSubAgents()
+	if m.state == uiChat {
+		if cmd := m.ensureAnimating(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		// Same for the chat scrollbar's auto-hide: a scroll may be applied
+		// from anywhere, so the deadline is armed here instead of being
+		// handed back to each call site to forward.
+		if cmd := m.chat.EnsureScrollbarHide(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+	if cmd := m.endFrameUpdate(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 	return m, tea.Batch(cmds...)
 }
 
-// setSessionMessages sets the messages for the current session in the chat
+// ensureAnimating arms the shared clock while a visible transcript item is
+// spinning, a subagent is running or the todo pill is spinning. The latter
+// two spinners live in the chrome.
+func (m *UI) ensureAnimating() tea.Cmd {
+	return m.animClock.ensure(func() bool {
+		return m.subAgentsRunning > 0 || m.chat.hasVisibleAnimation() || m.todoSpinnerVisible()
+	})
+}
+
+// handleAnimTick advances every visible spinner by one frame. A tick that
+// changed nothing visible is scroll-only so the frame cache survives; one
+// that did keeps the view pinned to the bottom while following, since
+// animated items can change height. The Update tail re-arms the clock.
+func (m *UI) handleAnimTick(msg animTickMsg) {
+	if !m.animClock.accept(msg) || m.state != uiChat {
+		m.markScrollOnly()
+		return
+	}
+	todoMoved := m.todoSpinnerVisible() && spinnerFrameIndex(m.animClock.clock()) != m.lastTodoSpinnerFrame
+	if !m.chat.advanceVisible() && m.subAgentsRunning == 0 && !todoMoved {
+		// Nothing moved on screen, so the frame can be reused. It cannot be
+		// when the header or the todo pill is spinning: those spinners are
+		// outside the list and reusing the frame would freeze them.
+		m.markScrollOnly()
+		return
+	}
+	if m.chat.Follow() {
+		m.chat.ScrollToBottom()
+	}
+}
+
+// setSessionMessages sets the messages for the current session in the chat,
+// treating every dispatch as finished.
 func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
+	return m.setSessionMessagesWithBusy(msgs, nil)
+}
+
+// setSessionMessagesWithBusy sets the messages for the current session in
+// the chat. dispatchBusy is what the session load probed off the event loop
+// for the open dispatches (see probeOpenDispatches), so nothing here queries
+// the workspace. The nested tools of agent tool calls are attached later,
+// by applyNestedTranscripts.
+func (m *UI) setSessionMessagesWithBusy(msgs []message.Message, dispatchBusy map[string]bool) tea.Cmd {
 	var cmds []tea.Cmd
 	// Build tool result map to link tool calls with their results
 	msgPtrs := make([]*message.Message, len(msgs))
@@ -1492,34 +1986,81 @@ func (m *UI) setSessionMessages(msgs []message.Message) tea.Cmd {
 		}
 	}
 
-	// Load nested tool calls for agent/agentic_fetch tools.
-	m.loadNestedToolCalls(items)
+	m.setMessagePlanFlags(items)
+	replayDispatchReports(items, msgPtrs, func(messageID, toolCallID string) bool {
+		return dispatchBusy[m.com.Workspace.CreateAgentToolSessionID(messageID, toolCallID)]
+	})
 
 	// If the user switches between sessions while the agent is working we
 	// want to make sure the animations are shown. Gate on the agent actually
 	// being busy: a session that was killed mid-generation can persist an
-	// assistant message with no Finish part, which still reports isSpinning()
-	// even though nothing is running. Starting animations for it here would
+	// assistant message with no Finish part, which still reports Spinning()
+	// even though nothing is running. Allowing the clock for it here would
 	// leave a ghost "working" spinner (and a second one alongside any tool
-	// spinner) after the session is reloaded.
-	if m.isAgentBusy() {
-		for _, item := range items {
-			if animatable, ok := item.(chat.Animatable); ok {
-				if cmd := animatable.StartAnimation(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
-			}
-		}
-	}
+	// spinner) after the session is reloaded. Messages arriving for the
+	// session re-enable the clock.
+	m.animClock.frozen = !m.isAgentBusy()
 
 	if cmd := m.chat.SetMessages(items...); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
-	if cmd := m.chat.RestartPausedVisibleAnimations(); cmd != nil {
-		cmds = append(cmds, cmd)
+	// SetMessages rebuilds the items from stored messages, which cannot
+	// include the placeholder. Put it back when this session is still
+	// waiting on one, so switching away and back does not lose the
+	// spinner for the rest of the turn.
+	if m.syncPendingItem() {
+		m.animClock.frozen = false
 	}
 	m.chat.SelectLast()
 	return tea.Sequence(cmds...)
+}
+
+// replayDispatchReports settles dispatch items whose subagent is no longer
+// working.
+//
+// A dispatched subagent outlives its own tool result, so the report landing
+// later is the only sign it finished. On a live run that report arrives as
+// an event, but a session read back from storage has to recover it from the
+// transcript: without this every subagent that finished long ago would look
+// like it is still working, in the transcript, the sidebar, the header count
+// and the warning shown when quitting.
+//
+// Only the latest dispatch under a label can still be working, and only if
+// it has not reported since. Even then it may have been cut off when Crush
+// last exited, so busy asks the backend whether its session is live.
+func replayDispatchReports(items []chat.MessageItem, msgs []*message.Message, busy func(messageID, toolCallID string) bool) {
+	latest := agent.LatestDispatches(msgs)
+	forEachToolItem(items, func(item chat.ToolMessageItem) {
+		dispatch, ok := item.(*chat.AgentToolMessageItem)
+		if !ok || dispatch.DispatchLabel() == "" {
+			return
+		}
+		state, ok := latest[dispatch.DispatchLabel()]
+		callID := dispatch.ToolCall().ID
+		if ok && state.CallID == callID && state.Open && busy(dispatch.MessageID(), callID) {
+			return
+		}
+		dispatch.MarkDispatchReported()
+	})
+}
+
+// forEachToolItem visits every tool item in items, including those nested
+// inside another tool.
+func forEachToolItem(items []chat.MessageItem, visit func(chat.ToolMessageItem)) {
+	for _, item := range items {
+		tool, ok := item.(chat.ToolMessageItem)
+		if !ok {
+			continue
+		}
+		visit(tool)
+		if container, ok := item.(chat.NestedToolContainer); ok {
+			nested := make([]chat.MessageItem, 0, len(container.NestedTools()))
+			for _, n := range container.NestedTools() {
+				nested = append(nested, n)
+			}
+			forEachToolItem(nested, visit)
+		}
+	}
 }
 
 // handleConnectionEvent reports the health of the client-server link and,
@@ -1547,16 +2088,28 @@ func (m *UI) handleConnectionEvent(msg workspace.ConnectionEvent) []tea.Cmd {
 			TTL:  DefaultStatusTTL,
 		}
 	}
-	m.status.SetInfoMsg(info)
-	cmds := []tea.Cmd{clearInfoMsgCmd(info.TTL)}
-	if msg.State == workspace.ConnectionRecovered && m.session != nil {
-		cmds = append(cmds, m.loadSession(m.session.ID))
+	cmds := []tea.Cmd{m.status.Show(info)}
+	if msg.State == workspace.ConnectionRecovered {
+		// Events published while the stream was down are gone: re-sync the
+		// memoized MCP states alongside the session reload.
+		if cmd := m.requestMCPRefresh(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		if m.session != nil {
+			cmds = append(cmds, m.loadSession(m.session.ID))
+		}
 	}
 	return cmds
 }
 
-// loadNestedToolCalls recursively loads nested tool calls for agent/agentic_fetch tools.
-func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
+// loadNestedToolCalls recursively attaches nested tool calls to
+// agent/agentic_fetch tools, building them from the nested transcripts the
+// session load read off the event loop (see loadNestedTranscripts). A tool
+// with no transcript keeps the nested tools it has.
+//
+// A dispatch nested inside another agent is never the latest dispatch of
+// the session, so like replayDispatchReports it is settled here.
+func (m *UI) loadNestedToolCalls(items []chat.MessageItem, transcripts map[string][]message.Message) {
 	for _, item := range items {
 		nestedContainer, ok := item.(chat.NestedToolContainer)
 		if !ok {
@@ -1573,9 +2126,8 @@ func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
 		// Get the agent tool session ID.
 		agentSessionID := m.com.Workspace.CreateAgentToolSessionID(messageID, tc.ID)
 
-		// Fetch nested messages.
-		nestedMsgs, err := m.com.Workspace.ListMessages(context.Background(), agentSessionID)
-		if err != nil || len(nestedMsgs) == 0 {
+		nestedMsgs := transcripts[agentSessionID]
+		if len(nestedMsgs) == 0 {
 			continue
 		}
 
@@ -1596,6 +2148,9 @@ func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
 					if simplifiable, ok := nestedToolItem.(chat.Compactable); ok {
 						simplifiable.SetCompact(true)
 					}
+					if dispatch, ok := nestedToolItem.(*chat.AgentToolMessageItem); ok && dispatch.DispatchLabel() != "" {
+						dispatch.MarkDispatchReported()
+					}
 					nestedTools = append(nestedTools, nestedToolItem)
 				}
 			}
@@ -1606,10 +2161,25 @@ func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
 		for i, nt := range nestedTools {
 			nestedMessageItems[i] = nt
 		}
-		m.loadNestedToolCalls(nestedMessageItems)
+		m.loadNestedToolCalls(nestedMessageItems, transcripts)
 
 		// Set nested tools on the parent.
 		nestedContainer.SetNestedTools(nestedTools)
+	}
+}
+
+// setMessagePlanFlags marks assistant message items as plan-agent output
+// while the UI is in plan mode, so their streaming content renders as the
+// open plan card. Finished non-plan messages ignore the flag, so reloading
+// an old session in plan mode never grows spurious cards.
+func (m *UI) setMessagePlanFlags(items []chat.MessageItem) {
+	if m.mode != uiInputModePlan {
+		return
+	}
+	for _, item := range items {
+		if a, ok := item.(*chat.AssistantMessageItem); ok {
+			a.SetPlanAgent(true)
+		}
 	}
 }
 
@@ -1617,6 +2187,12 @@ func (m *UI) loadNestedToolCalls(items []chat.MessageItem) {
 // if the message is a tool result it will update the corresponding tool call message
 func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 	var cmds []tea.Cmd
+
+	// The real message carries its own spinner from here on.
+	if msg.Role == message.Assistant && m.pending.sessionID == msg.SessionID {
+		m.handOffPendingTurn()
+	}
+	defer m.syncPendingItem()
 
 	existing := m.chat.MessageItem(msg.ID)
 	if existing != nil {
@@ -1626,53 +2202,38 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 
 	switch msg.Role {
 	case message.User:
-		// Shell commands are rendered live via shellResultMsg; skip
-		// the persisted duplicate.
-		hasShellCmd := false
-		for _, part := range msg.Parts {
-			if _, ok := part.(message.ShellCommand); ok {
-				hasShellCmd = true
-				break
-			}
-		}
-		if hasShellCmd {
+		if m.takeLiveBangRun(msg) {
 			return nil
 		}
-		m.lastUserMessageTime = msg.CreatedAt
-		items := chat.ExtractMessageItems(m.com.Styles, &msg, nil, m.com.Workspace.WorkingDir())
-		for _, item := range items {
-			if animatable, ok := item.(chat.Animatable); ok {
-				if cmd := animatable.StartAnimation(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+		// A subagent report arrives on a user-role message but is not
+		// the user speaking, so it does not move the last-user mark. It
+		// does end the dispatch item's spinner, since the report landing
+		// is the only signal that the subagent finished.
+		if msg.HasSubAgentReport() {
+			for _, report := range msg.DispatchReports() {
+				m.markDispatchReported(report.Label)
 			}
+		} else {
+			m.lastUserMessageTime = msg.CreatedAt
 		}
+		items := chat.ExtractMessageItems(m.com.Styles, &msg, nil, m.com.Workspace.WorkingDir())
 		m.chat.AppendMessages(items...)
-		if cmd := m.chat.ScrollToBottomAndAnimate(); cmd != nil {
-			cmds = append(cmds, cmd)
+		// A subagent report leaves a scrolled-up reader where they are.
+		if !msg.HasSubAgentReport() || m.chat.Follow() {
+			m.chat.ScrollToBottom()
 		}
 	case message.Assistant:
 		items := chat.ExtractMessageItems(m.com.Styles, &msg, nil, m.com.Workspace.WorkingDir())
-		for _, item := range items {
-			if animatable, ok := item.(chat.Animatable); ok {
-				if cmd := animatable.StartAnimation(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
-			}
-		}
+		m.setMessagePlanFlags(items)
 		m.chat.AppendMessages(items...)
 		if m.chat.Follow() {
-			if cmd := m.chat.ScrollToBottomAndAnimate(); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
+			m.chat.ScrollToBottom()
 		}
 		if chat.ShouldShowAssistantInfo(&msg) {
 			infoItem := chat.NewAssistantInfoItem(m.com.Styles, &msg, m.com.Config(), time.Unix(m.lastUserMessageTime, 0))
 			m.chat.AppendMessages(infoItem)
 			if m.chat.Follow() {
-				if cmd := m.chat.ScrollToBottomAndAnimate(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.chat.ScrollToBottom()
 			}
 		}
 	case message.Tool:
@@ -1684,15 +2245,36 @@ func (m *UI) appendSessionMessage(msg message.Message) tea.Cmd {
 			}
 			if toolMsgItem, ok := toolItem.(chat.ToolMessageItem); ok {
 				toolMsgItem.SetResult(&tr)
-				if m.chat.Follow() {
-					if cmd := m.chat.ScrollToBottomAndAnimate(); cmd != nil {
-						cmds = append(cmds, cmd)
+				// Reopening a finished subagent puts it back to work, so
+				// its dispatch item has to start spinning again.
+				if tr.Name == agent.AgentSendToolName && tr.Metadata != "" {
+					var meta agent.AgentSendResponseMetadata
+					if json.Unmarshal([]byte(tr.Metadata), &meta) == nil && meta.Reopened {
+						m.markDispatchRunning(meta.Label)
 					}
+				}
+				if m.chat.Follow() {
+					m.chat.ScrollToBottom()
 				}
 			}
 		}
 	}
 	return tea.Sequence(cmds...)
+}
+
+// takeLiveBangRun reports whether msg is the stored copy of a bang command
+// this UI ran, and so already shows live, and if so stops waiting for it.
+func (m *UI) takeLiveBangRun(msg message.Message) bool {
+	cmds := msg.ShellCommands()
+	if len(cmds) == 0 {
+		return false
+	}
+	run := bangRun{msg.SessionID, cmds[0].Command}
+	if m.liveBangRuns[run] == 0 {
+		return false
+	}
+	m.liveBangRuns[run]--
+	return true
 }
 
 func (m *UI) handleClickFocus(msg tea.MouseClickMsg) (cmd tea.Cmd) {
@@ -1705,21 +2287,53 @@ func (m *UI) handleClickFocus(msg tea.MouseClickMsg) (cmd tea.Cmd) {
 		m.chat.Blur()
 		return nil
 	case m.focus != uiFocusEditor && image.Pt(msg.X, msg.Y).In(m.layout.editor):
-		m.focus = uiFocusEditor
 		if m.activeInline != nil {
-			m.activeInline.SetFocused(true)
+			m.focusActiveInline(uiFocusEditor)
 		} else {
+			m.focus = uiFocusEditor
 			cmd = m.textarea.Focus()
+			m.chat.Blur()
 		}
 		m.sidebarScrollbarVisible = false
-		m.chat.Blur()
 	case m.focus != uiFocusMain && image.Pt(msg.X, msg.Y).In(m.layout.main):
-		m.focus = uiFocusMain
+		if m.activeInline != nil {
+			m.focusActiveInline(uiFocusMain)
+		} else {
+			m.focus = uiFocusMain
+			m.textarea.Blur()
+			m.chat.Focus()
+		}
 		m.sidebarScrollbarVisible = false
-		m.textarea.Blur()
-		m.chat.Focus()
 	}
 	return cmd
+}
+
+// focusActiveInline moves focus between an inline editor and the chat while
+// preserving the editor and reconciling any collapsed layout.
+func (m *UI) focusActiveInline(focus uiFocusState) {
+	if m.activeInline == nil {
+		return
+	}
+
+	m.focus = focus
+	m.textarea.Blur()
+	switch focus {
+	case uiFocusEditor:
+		m.activeInline.SetFocused(true)
+		if m.chat != nil {
+			m.chat.Blur()
+		}
+	case uiFocusMain:
+		m.activeInline.SetFocused(false)
+		if m.chat != nil {
+			m.chat.Focus()
+			m.chat.SetSelected(m.chat.Len() - 1)
+		}
+	}
+
+	if m.status != nil && m.chat != nil {
+		m.updateLayoutAndSize()
+	}
 }
 
 // updateSessionMessage updates an existing message in the current session in
@@ -1727,18 +2341,16 @@ func (m *UI) handleClickFocus(msg tea.MouseClickMsg) (cmd tea.Cmd) {
 // calls as well that is why we need to handle creating/updating each tool call
 // message too.
 func (m *UI) updateSessionMessage(msg message.Message) tea.Cmd {
+	// A message update means work is active; the animation clock may have
+	// been frozen by a non-busy session reload (ghost-spinner guard).
+	m.animClock.frozen = false
 	var cmds []tea.Cmd
 	existingItem := m.chat.MessageItem(msg.ID)
 
 	if existingItem != nil {
 		if assistantItem, ok := existingItem.(*chat.AssistantMessageItem); ok {
-			// SetMessage returns a StartAnimation Cmd when the message
-			// transitions back to spinning (e.g. its streamed content was
-			// reset for a retry). Propagate it so the spinner re-arms
-			// instead of freezing.
-			if cmd := assistantItem.SetMessage(&msg); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
+			assistantItem.SetMessage(&msg)
+			assistantItem.SetPlanAgent(m.mode == uiInputModePlan)
 		}
 	}
 
@@ -1762,6 +2374,8 @@ func (m *UI) updateSessionMessage(msg message.Message) tea.Cmd {
 		m.chat.RemoveMessage(chat.AssistantInfoID(msg.ID))
 	}
 
+	m.chat.RemoveStaleToolCalls(msg.ID, msg.ToolCalls())
+
 	var items []chat.MessageItem
 	for _, tc := range msg.ToolCalls() {
 		existingToolItem := m.chat.MessageItem(tc.ID)
@@ -1778,19 +2392,10 @@ func (m *UI) updateSessionMessage(msg message.Message) tea.Cmd {
 		}
 	}
 
-	for _, item := range items {
-		if animatable, ok := item.(chat.Animatable); ok {
-			if cmd := animatable.StartAnimation(); cmd != nil {
-				cmds = append(cmds, cmd)
-			}
-		}
-	}
-
 	m.chat.AppendMessages(items...)
 	if m.chat.Follow() {
-		if cmd := m.chat.ScrollToBottomAndSelectLast(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
+		m.chat.ScrollToBottom()
+		m.chat.SelectLast()
 	}
 
 	return tea.Sequence(cmds...)
@@ -1811,27 +2416,15 @@ func (m *UI) handleChildSessionMessage(event pubsub.Event[message.Message]) tea.
 	if !ok {
 		return nil
 	}
+	// Nested tool activity means the agent is running; the animation clock
+	// may have been frozen by a non-busy session reload.
+	m.animClock.frozen = false
 
-	// Find the parent agent tool item.
-	var agentItem chat.NestedToolContainer
-	for i := 0; i < m.chat.Len(); i++ {
-		item := m.chat.MessageItem(toolCallID)
-		if item == nil {
-			continue
-		}
-		if agent, ok := item.(chat.NestedToolContainer); ok {
-			if toolMessageItem, ok := item.(chat.ToolMessageItem); ok {
-				if toolMessageItem.ToolCall().ID == toolCallID {
-					// Verify this agent belongs to the correct parent message.
-					// We can't directly check parentMessageID on the item, so we trust the session parsing.
-					agentItem = agent
-					break
-				}
-			}
-		}
-	}
-
-	if agentItem == nil {
+	// Find the parent agent tool item. A nested tool's ID also maps to its
+	// parent, so the ID check keeps this to the item that owns the session.
+	item := m.chat.MessageItem(toolCallID)
+	agentItem, ok := item.(chat.NestedToolContainer)
+	if tool, isTool := item.(chat.ToolMessageItem); !ok || !isTool || tool.ToolCall().ID != toolCallID {
 		return nil
 	}
 
@@ -1854,11 +2447,6 @@ func (m *UI) handleChildSessionMessage(event pubsub.Event[message.Message]) tea.
 			if simplifiable, ok := nestedItem.(chat.Compactable); ok {
 				simplifiable.SetCompact(true)
 			}
-			if animatable, ok := nestedItem.(chat.Animatable); ok {
-				if cmd := animatable.StartAnimation(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
-			}
 			nestedTools = append(nestedTools, nestedItem)
 		}
 	}
@@ -1880,9 +2468,8 @@ func (m *UI) handleChildSessionMessage(event pubsub.Event[message.Message]) tea.
 	m.chat.UpdateNestedToolIDs(toolCallID)
 
 	if m.chat.Follow() {
-		if cmd := m.chat.ScrollToBottomAndSelectLast(); cmd != nil {
-			cmds = append(cmds, cmd)
-		}
+		m.chat.ScrollToBottom()
+		m.chat.SelectLast()
 	}
 
 	return tea.Sequence(cmds...)
@@ -1919,6 +2506,29 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		if m.focus == uiFocusEditor {
 			cmds = append(cmds, m.textarea.Focus())
 		}
+	case dialog.ActionCloseOAuth:
+		// Same as ActionClose, but with a cleanup command that cancels
+		// the in-flight authorization before the dialog goes away.
+		m.dialog.CloseFrontDialog()
+
+		if msg.Cmd != nil {
+			cmds = append(cmds, msg.Cmd)
+		}
+
+		if isOnboarding {
+			if cmd := m.openModelsDialog(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+
+		if m.focus == uiFocusEditor {
+			cmds = append(cmds, m.textarea.Focus())
+		}
+	case dialog.ActionSelectAuthMethod:
+		m.dialog.CloseDialog(dialog.AuthMethodID)
+		if cmd := m.openAuthenticationDialogWithMethod(msg.Provider, msg.Model, msg.ModelType, msg.UseOAuth); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case dialog.ActionCmd:
 		if msg.Cmd != nil {
 			cmds = append(cmds, msg.Cmd)
@@ -1938,7 +2548,18 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 
 	// Command dialog messages.
 	case dialog.ActionToggleYoloMode:
-		m.toggleYoloMode()
+		if m.mode == uiInputModePlan {
+			// Same as Ctrl+Y in plan mode: YOLO only exists as YOLO
+			// coding, so activating it leaves plan mode.
+			if cmd := m.switchPlanToYolo(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		} else {
+			cmds = append(cmds, m.toggleModeAndReport(permission.PermissionModeYolo))
+		}
+		m.dialog.CloseDialog(dialog.CommandsID)
+	case dialog.ActionToggleSysadminMode:
+		cmds = append(cmds, m.toggleModeAndReport(permission.PermissionModeSysadmin))
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionSelectNotificationStyle:
 		cfg := m.com.Config()
@@ -1998,51 +2619,222 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		}
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionToggleThinking:
-		cmds = append(cmds, m.updateAgentModelCmd(func() tea.Msg {
-			cfg := m.com.Config()
-			if cfg == nil {
-				return util.ReportError(errors.New("configuration not found"))()
+		cmds = append(cmds, m.updateCoderModel(func(model *config.SelectedModel) string {
+			model.Think = !model.Think
+			if model.Think {
+				return "Thinking mode enabled"
 			}
-
-			agentCfg, ok := cfg.Agents[config.AgentCoder]
-			if !ok {
-				return util.ReportError(errors.New("agent configuration not found"))()
-			}
-
-			currentModel := cfg.Models[agentCfg.Model]
-			currentModel.Think = !currentModel.Think
-			if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, agentCfg.Model, currentModel); err != nil {
-				return util.ReportError(err)()
-			}
-			m.com.Workspace.UpdateAgentModel(context.TODO())
-			status := "disabled"
-			if currentModel.Think {
-				status = "enabled"
-			}
-			return util.NewInfoMsg("Thinking mode " + status)
+			return "Thinking mode disabled"
 		}))
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionToggleTransparentBackground:
+		// Flip what is on screen, which a host theme may have overridden,
+		// rather than the config value.
+		newValue := !m.isTransparent
+		ws := m.com.Workspace
 		cmds = append(cmds, func() tea.Msg {
-			cfg := m.com.Config()
-			if cfg == nil {
+			if ws.Config() == nil {
 				return util.ReportError(errors.New("configuration not found"))()
 			}
-
-			isTransparent := cfg.Options != nil && cfg.Options.TUI.IsTransparent()
-			newValue := !isTransparent
-			if err := m.com.Workspace.SetConfigField(config.ScopeGlobal, "options.tui.transparent", newValue); err != nil {
+			if err := ws.SetConfigField(config.ScopeGlobal, "options.tui.transparent", newValue); err != nil {
 				return util.ReportError(err)()
 			}
-			m.isTransparent = newValue
-
-			status := "disabled"
-			if newValue {
-				status = "enabled"
-			}
-			return util.NewInfoMsg("Transparent background " + status)
+			return transparencyToggledMsg{transparent: newValue}
 		})
 		m.dialog.CloseDialog(dialog.CommandsID)
+	case dialog.ActionSwitchTheme:
+		themeName := msg.Theme
+		newStyles, err := styles.LoadTheme(themeName)
+		if err != nil {
+			cmds = append(cmds, util.ReportError(err))
+			break
+		}
+		if err := m.com.Workspace.SetConfigField(config.ScopeGlobal, "options.tui.active_theme", themeName); err != nil {
+			if m.preThemeStyles != nil {
+				m.applyTheme(*m.preThemeStyles)
+				m.preThemeStyles = nil
+			}
+			cmds = append(cmds, util.ReportError(err))
+			break
+		}
+		m.applyTheme(newStyles)
+		m.preThemeStyles = nil
+		m.userAppliedTheme()
+		cmds = append(cmds, util.ReportInfo("Theme switched to "+themeName))
+		m.userThemeSelected = true
+		m.dialog.CloseDialog(dialog.ThemeID)
+	case dialog.ActionPreviewTheme:
+		if newStyles, err := styles.LoadTheme(msg.Theme); err == nil {
+			m.previewTheme(newStyles)
+		}
+	case dialog.ActionRevertThemePreview:
+		if m.preThemeStyles != nil {
+			m.applyTheme(*m.preThemeStyles)
+			m.preThemeStyles = nil
+		}
+		m.dialog.CloseDialog(dialog.ThemeID)
+	case dialog.ActionPreviewThemePalette:
+		if newStyles, err := styles.LoadPaletteTheme(msg.Base, msg.Palette); err == nil {
+			m.previewTheme(newStyles)
+		}
+	case dialog.ActionSaveThemePalette:
+		// The theme is stored under its own name; Base only identifies the
+		// built-in palette its colors are derived from.
+		themeName := msg.Name
+		if themeName == "" {
+			themeName = msg.Base
+		}
+
+		// Write the file before touching the UI so a failed save never
+		// leaves colors applied that did not reach disk.
+		savePath, err := styles.ThemePath(themeName)
+		if err != nil {
+			cmds = append(cmds, util.ReportError(err))
+			break
+		}
+		tf := &styles.ThemeFile{Base: msg.Base, Palette: msg.Palette}
+		if err := styles.SaveThemeFile(savePath, tf); err != nil {
+			cmds = append(cmds, util.ReportError(err))
+			break
+		}
+
+		// Only take over the whole UI when the saved theme is the active
+		// one (or the implicit default). Otherwise the preview backup
+		// stays intact so esc restores the user's real theme instead of
+		// leaving the edited colors applied until restart.
+		activeTheme := common.ThemeNameFromConfig(m.com.Config())
+		isActive := strings.EqualFold(activeTheme, themeName)
+		if activeTheme == "" {
+			isActive = strings.EqualFold(themeName, "charmtone-panther")
+		}
+		if isActive {
+			newStyles, err := styles.LoadTheme(themeName)
+			if err != nil {
+				cmds = append(cmds, util.ReportError(err))
+				break
+			}
+			m.applyTheme(newStyles)
+			m.preThemeStyles = nil
+			m.userAppliedTheme()
+		}
+		cmds = append(cmds, util.ReportInfo("Theme saved"))
+		m.dialog.CloseDialog(dialog.ThemeEditorID)
+		if td, ok := m.dialog.Dialog(dialog.ThemeID).(*dialog.Theme); ok {
+			td.RefreshThemes(themeName)
+		}
+	case dialog.ActionEditTheme:
+		m.openThemeEditorDialog(msg.Name)
+	case dialog.ActionRevertThemePalette:
+		if m.preThemeStyles != nil {
+			m.applyTheme(*m.preThemeStyles)
+			m.preThemeStyles = nil
+		}
+		m.dialog.CloseDialog(dialog.ThemeEditorID)
+	case dialog.ActionRevertOverriddenTheme:
+		// Drop any user override layered on top of the built-in: the
+		// shadowing theme file and the config palette entry.
+		if path, err := styles.FindThemeFile(msg.Name); err == nil {
+			if err := os.Remove(path); err != nil {
+				cmds = append(cmds, util.ReportError(fmt.Errorf("revert theme: %w", err)))
+				break
+			}
+		}
+		// If the reverted theme is the active one, re-apply the pristine
+		// built-in so the change is visible immediately.
+		if strings.EqualFold(common.ThemeNameFromConfig(m.com.Config()), msg.Name) {
+			if newStyles, err := styles.LoadTheme(msg.Name); err == nil {
+				m.applyTheme(newStyles)
+				// A preview snapshot holds the styles from before the
+				// revert; esc must not bring them back.
+				m.preThemeStyles = nil
+				m.userAppliedTheme()
+			}
+		}
+		cmds = append(cmds, util.ReportInfo("Reverted "+msg.Name+" to its built-in colors"))
+		m.dialog.CloseDialog(dialog.ThemeID)
+		m.openThemeDialog()
+	case dialog.ActionCreateTheme:
+		base := msg.Base
+		if base == "" {
+			base = "charmtone-panther"
+		}
+		name := msg.Name
+		exported, err := styles.ExportResolvedPalette(base)
+		if err != nil {
+			// Fall back to the default theme when the base theme is no
+			// longer resolvable (e.g. a user theme that was since deleted).
+			base = "charmtone-panther"
+			exported, err = styles.ExportResolvedPalette(base)
+			if err != nil {
+				cmds = append(cmds, util.ReportError(err))
+				break
+			}
+		}
+		savePath, err := styles.ThemePath(name)
+		if err != nil {
+			cmds = append(cmds, util.ReportError(err))
+			break
+		}
+		// ExportResolvedPalette already pins Base to the built-in root the
+		// palette was resolved from. Keep it so the new theme stays
+		// loadable even if a user theme used as the source is later
+		// deleted or renamed.
+		if err := styles.SaveThemeFile(savePath, exported); err != nil {
+			cmds = append(cmds, util.ReportError(err))
+			break
+		}
+		if err := m.com.Workspace.SetConfigField(config.ScopeGlobal, "options.tui.active_theme", name); err != nil {
+			cmds = append(cmds, util.ReportError(err))
+			break
+		}
+		cmds = append(cmds, util.ReportInfo("Created new theme: "+name))
+		m.dialog.CloseDialog(dialog.ThemeNewID)
+		m.dialog.CloseDialog(dialog.ThemeID)
+		m.openThemeEditorDialog(name)
+	case dialog.ActionRenameTheme:
+		oldName := msg.OldName
+		newName := strings.ToLower(msg.NewName)
+		oldPath, newPath, err := styles.RenameThemeFile(oldName, newName)
+		if err != nil {
+			cmds = append(cmds, util.ReportError(err))
+			break
+		}
+		cfg := m.com.Config()
+		if cfg != nil && cfg.Options != nil && cfg.Options.TUI != nil && strings.EqualFold(cfg.Options.TUI.ActiveTheme, oldName) {
+			if err := m.com.Workspace.SetConfigField(config.ScopeGlobal, "options.tui.active_theme", newName); err != nil {
+				if rollbackErr := os.Rename(newPath, oldPath); rollbackErr != nil {
+					slog.Error("Failed to roll back theme rename", "error", rollbackErr)
+				}
+				cmds = append(cmds, util.ReportError(err))
+				break
+			}
+		}
+		cmds = append(cmds, util.ReportInfo("Renamed theme "+oldName+" to "+newName))
+		m.dialog.CloseDialog(dialog.ThemeID)
+		m.openThemeDialog()
+	case dialog.ActionDeleteTheme:
+		if err := styles.DeleteThemeFile(msg.Name); err != nil {
+			cmds = append(cmds, util.ReportError(err))
+			break
+		}
+		// If the deleted theme was active, reset to the default theme.
+		if strings.EqualFold(common.ThemeNameFromConfig(m.com.Config()), msg.Name) {
+			if err := m.com.Workspace.SetConfigField(config.ScopeGlobal, "options.tui.active_theme", "charmtone-panther"); err != nil {
+				cmds = append(cmds, util.ReportError(err))
+				break
+			}
+			newStyles, err := styles.LoadTheme("charmtone-panther")
+			if err != nil {
+				cmds = append(cmds, util.ReportError(err))
+				break
+			}
+			m.applyTheme(newStyles)
+			m.preThemeStyles = nil
+			m.userAppliedTheme()
+		}
+		cmds = append(cmds, util.ReportInfo("Deleted theme "+msg.Name))
+		m.dialog.CloseDialog(dialog.ThemeID)
+		m.openThemeDialog()
 	case dialog.ActionToggleMouseSupport:
 		cfg := m.com.Config()
 		if cfg == nil {
@@ -2068,6 +2860,7 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		})
 		m.dialog.CloseDialog(dialog.CommandsID)
 	case dialog.ActionQuit:
+		m.quitting = true
 		cmds = append(cmds, tea.Quit)
 	case dialog.ActionEnableDockerMCP:
 		m.dialog.CloseDialog(dialog.CommandsID)
@@ -2075,6 +2868,13 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 	case dialog.ActionDisableDockerMCP:
 		m.dialog.CloseDialog(dialog.CommandsID)
 		cmds = append(cmds, m.disableDockerMCP)
+	case dialog.ActionToggleMCP:
+		cmds = append(cmds, m.applyMCPToggle(msg))
+	case dialog.ActionToggleSkill:
+		// Sequence apply then refresh: the refresh must read the
+		// overrides after the toggle commits, or the dialog shows stale
+		// state.
+		cmds = append(cmds, tea.Sequence(m.applySkillToggle(msg), m.refreshSkillOverrides()))
 	case dialog.ActionInitializeProject:
 		if m.isAgentBusy() {
 			cmds = append(cmds, util.ReportWarn("Agent is busy, please wait before summarizing session..."))
@@ -2088,33 +2888,9 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 	case dialog.ActionSelectReasoningEffort:
-		if m.isAgentBusy() {
-			cmds = append(cmds, util.ReportWarn("Agent is busy, please wait..."))
-			break
-		}
-
-		cfg := m.com.Config()
-		if cfg == nil {
-			cmds = append(cmds, util.ReportError(errors.New("configuration not found")))
-			break
-		}
-
-		agentCfg, ok := cfg.Agents[config.AgentCoder]
-		if !ok {
-			cmds = append(cmds, util.ReportError(errors.New("agent configuration not found")))
-			break
-		}
-
-		currentModel := cfg.Models[agentCfg.Model]
-		currentModel.ReasoningEffort = msg.Effort
-		if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, agentCfg.Model, currentModel); err != nil {
-			cmds = append(cmds, util.ReportError(err))
-			break
-		}
-
-		cmds = append(cmds, m.updateAgentModelCmd(func() tea.Msg {
-			m.com.Workspace.UpdateAgentModel(context.TODO())
-			return util.NewInfoMsg("Reasoning effort set to " + msg.Effort)
+		cmds = append(cmds, m.updateCoderModel(func(model *config.SelectedModel) string {
+			model.ReasoningEffort = msg.Effort
+			return "Reasoning effort set to " + msg.Effort
 		}))
 		m.dialog.CloseDialog(dialog.ReasoningID)
 	case dialog.ActionPermissionResponse:
@@ -2127,6 +2903,19 @@ func (m *UI) handleDialogMsg(msg tea.Msg) tea.Cmd {
 		case dialog.PermissionDeny:
 			m.com.Workspace.PermissionDeny(msg.Permission)
 		}
+
+	case dialog.ActionPinentrySubmit:
+		m.dialog.CloseDialog(dialog.PinentryID)
+		m.com.Workspace.PinentryRespond(msg.RequestID, msg.Secret)
+	case dialog.ActionPinentryCancel:
+		m.dialog.CloseDialog(dialog.PinentryID)
+		m.com.Workspace.PinentryCancel(msg.RequestID)
+	case dialog.ActionSSHSubmit:
+		m.dialog.CloseDialog(dialog.SSHID)
+		m.com.Workspace.SSHRespond(msg.RequestID, msg.Secret)
+	case dialog.ActionSSHCancel:
+		m.dialog.CloseDialog(dialog.SSHID)
+		m.com.Workspace.SSHCancel(msg.RequestID)
 
 	case dialog.ActionFilePickerSelected:
 		cmds = append(cmds, tea.Sequence(
@@ -2229,8 +3018,22 @@ func (m *UI) refreshHyperAndRetrySelect(msg dialog.ActionSelectModel) tea.Cmd {
 	}
 }
 
+// updateHyperCredits refreshes the displayed Hyper balance from the most
+// recent /v1/credits fetch. The balance is fetched on startup, polled
+// while idle and refreshed on every response during a session, so reading
+// the stored value here is enough: until the first fetch lands the
+// balance is unknown and stays hidden.
+func (m *UI) updateHyperCredits() {
+	if !m.com.IsHyper() {
+		return
+	}
+	m.hyperCredits = hyper.Balance()
+}
+
 // fetchHyperCredits returns a command that asynchronously fetches the
-// remaining Hyper credits from the API.
+// remaining Hyper credits from the /v1/credits endpoint. An expired
+// OAuth token is refreshed first so a long-running session keeps
+// reporting a balance.
 func (m *UI) fetchHyperCredits() tea.Cmd {
 	return func() tea.Msg {
 		var (
@@ -2239,7 +3042,7 @@ func (m *UI) fetchHyperCredits() tea.Cmd {
 			providerCfg config.ProviderConfig
 		)
 		getAPIKey := func() (ok bool) {
-			if cfg = m.com.Config(); cfg == nil {
+			if cfg = m.com.Config(); cfg == nil || cfg.Providers == nil {
 				return false
 			}
 			if providerCfg, ok = cfg.Providers.Get(hyper.Name); !ok {
@@ -2267,73 +3070,82 @@ func (m *UI) fetchHyperCredits() tea.Cmd {
 		defer cancel()
 		credits, err := hyper.FetchCredits(ctx, apiKey)
 		if err != nil {
-			slog.Error("Failed to fetch Hyper credits", "error", err)
+			slog.Warn("Failed to fetch Hyper credits", "error", err)
 			return nil
 		}
 		return creditsUpdatedMsg{credits: credits}
 	}
 }
 
-// restoreModelFromSession checks the last assistant message in the
-// loaded session and, if it used a different provider/model than the
-// current config, restores that model/provider provided it is still
-// available. Returns a tea.Cmd that rebuilds the agent models if a
-// switch was made, or nil if no switch was needed.
-func (m *UI) restoreModelFromSession(msgs []message.Message) tea.Cmd {
-	var lastAssistant *message.Message
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == message.Assistant && !msgs[i].IsSummaryMessage {
-			lastAssistant = &msgs[i]
-			break
+// hyperCreditsTicker schedules the next Hyper credits poll.
+func (m *UI) hyperCreditsTicker() tea.Cmd {
+	return tea.Tick(hyperCreditsPollInterval, func(time.Time) tea.Msg {
+		return hyperCreditsPollMsg{}
+	})
+}
+
+// fetchGitBranch reads the workspace's checked-out branch off the render
+// path. A failed read keeps whatever the last poll reported.
+func (m *UI) fetchGitBranch() tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), gitBranchFetchTimeout)
+		defer cancel()
+		branch, err := m.com.Workspace.GitBranch(ctx)
+		if err != nil {
+			slog.Warn("Failed to read the git branch", "error", err)
+			return nil
 		}
+		return gitBranchUpdatedMsg{branch: branch}
 	}
-	if lastAssistant == nil || lastAssistant.Provider == "" || lastAssistant.Model == "" {
+}
+
+// gitBranchTicker schedules the next git branch poll.
+func (m *UI) gitBranchTicker() tea.Cmd {
+	gen := m.gitBranchPollGen
+	return tea.Tick(m.gitBranchPollDelay(), func(time.Time) tea.Msg {
+		return gitBranchPollMsg{gen: gen}
+	})
+}
+
+// handleGitBranchPoll reads the branch and re-arms the poll timer, unless
+// the tick belongs to a superseded timer.
+func (m *UI) handleGitBranchPoll(msg gitBranchPollMsg) tea.Cmd {
+	if msg.gen != m.gitBranchPollGen {
 		return nil
 	}
+	return tea.Batch(m.fetchGitBranch(), m.gitBranchTicker())
+}
 
-	cfg := m.com.Config()
-	if cfg == nil {
-		return nil
+// gitBranchPollDelay is the delay before the next git branch poll. It is
+// longer while the window is known to be unfocused; terminals that do not
+// report focus always poll at the regular interval.
+func (m *UI) gitBranchPollDelay() time.Duration {
+	if m.caps.ReportFocusEvents && !m.notifyWindowFocused {
+		return gitBranchBlurredPollInterval
+	}
+	return gitBranchPollInterval
+}
+
+// updateCoderModel applies change to the coder model's settings, saves them
+// and rebuilds the agent's models. change returns the message to report.
+func (m *UI) updateCoderModel(change func(*config.SelectedModel) string) tea.Cmd {
+	current, ok := m.currentModel()
+	if !ok {
+		return util.ReportError(errors.New("agent configuration not found"))
 	}
 
-	currentLarge := cfg.Models[config.SelectedModelTypeLarge]
-	if currentLarge.Provider == lastAssistant.Provider && currentLarge.Model == lastAssistant.Model {
-		return nil
+	model := current.ModelCfg
+	info := change(&model)
+	if err := saveModelPick(m.com.Workspace, m.currentSessionID(), config.SelectedModelTypeLarge, model); err != nil {
+		return util.ReportError(err)
 	}
 
-	if !cfg.IsModelAvailable(lastAssistant.Provider, lastAssistant.Model) {
-		slog.Debug("Skipping model restoration: provider/model not available",
-			"provider", lastAssistant.Provider,
-			"model", lastAssistant.Model)
-		return nil
-	}
-
-	selectedModel := config.SelectedModel{
-		Provider: lastAssistant.Provider,
-		Model:    lastAssistant.Model,
-	}
-	if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeLarge, selectedModel); err != nil {
-		slog.Error("Failed to restore model from session", "error", err)
-		return nil
-	}
-
-	m.applyThemeForProvider(lastAssistant.Provider)
-
-	if _, ok := cfg.Models[config.SelectedModelTypeSmall]; !ok {
-		smallModel := m.com.Workspace.GetDefaultSmallModel(lastAssistant.Provider)
-		if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, config.SelectedModelTypeSmall, smallModel); err != nil {
-			slog.Error("Failed to set small model during session restore", "error", err)
-		}
-	}
-
+	info += m.nextMessageNote()
 	return m.updateAgentModelCmd(func() tea.Msg {
 		if err := m.com.Workspace.UpdateAgentModel(context.TODO()); err != nil {
-			return util.ReportError(err)
+			return util.ReportError(err)()
 		}
-		slog.Info("Restored model from session",
-			"provider", lastAssistant.Provider,
-			"model", lastAssistant.Model)
-		return nil
+		return util.NewInfoMsg(info)
 	})
 }
 
@@ -2341,11 +3153,6 @@ func (m *UI) restoreModelFromSession(msgs []message.Message) tea.Cmd {
 // pre-checks (such as a silent Hyper OAuth refresh) have completed.
 func (m *UI) handleSelectModel(msg dialog.ActionSelectModel) tea.Cmd {
 	var cmds []tea.Cmd
-
-	// we ignore dialogs with the oauth id as they need to be able to be dismissed
-	if m.isAgentBusy() && !m.dialog.ContainsDialog(dialog.OAuthID) {
-		return util.ReportWarn("Agent is busy, please wait...")
-	}
 
 	cfg := m.com.Config()
 	if cfg == nil {
@@ -2374,7 +3181,48 @@ func (m *UI) handleSelectModel(msg dialog.ActionSelectModel) tea.Cmd {
 		m.com.Workspace.ImportCopilot()
 	}
 
-	if !isConfigured() || msg.ReAuthenticate {
+	// The OpenAI and xAI providers hold exactly one credential: an
+	// account login or an API key. The empty model ID marks the OAuth
+	// flow's hand-off message (sign-in completed, or the method choice
+	// going to OAuth), and a catalog model needs one of the credentials
+	// before it can serve.
+	if providerID == string(catwalk.InferenceProviderOpenAI) ||
+		providerID == string(catwalk.InferenceProviderXAI) {
+		providerCfg, _ := cfg.Providers.Get(providerID)
+		if msg.Model.Model == "" {
+			m.dialog.CloseDialog(dialog.ModelsID)
+			if providerCfg.OAuthToken != nil && !msg.ReAuthenticate {
+				// A sign-in just completed: reopen the list so the user
+				// can pick from the now-available catalog.
+				m.dialog.CloseDialog(dialog.OAuthID)
+				if cmd := m.openModelsDialog(); cmd != nil {
+					return cmd
+				}
+				return nil
+			}
+			return m.openAuthenticationDialog(msg.Provider, msg.Model, msg.ModelType)
+		}
+		if providerCfg.OAuthToken == nil && !providerCfg.HasAPIKey(m.com.Workspace.Resolver()) {
+			m.dialog.CloseDialog(dialog.ModelsID)
+			return m.openAuthenticationDialog(msg.Provider, msg.Model, msg.ModelType)
+		}
+	}
+
+	// A provider that declares an OAuth flow but has not signed in yet can
+	// serve nothing: picking one of its models opens the sign-in rather than
+	// trying to build a client with no credential.
+	var needsSignIn bool
+	if providerCfg, ok := cfg.Providers.Get(providerID); ok {
+		needsSignIn = providerCfg.NeedsSignIn()
+		// The placeholder picked from the list, not handed back by a
+		// finished sign-in: the catalog is still locked, so sign in again.
+		if msg.Model.Model == "" && !m.dialog.ContainsDialog(dialog.OAuthID) &&
+			!slices.ContainsFunc(providerCfg.Models, func(model catwalk.Model) bool { return model.Name != "" }) {
+			needsSignIn = true
+		}
+	}
+
+	if !isConfigured() || needsSignIn || msg.ReAuthenticate {
 		m.dialog.CloseDialog(dialog.ModelsID)
 		if cmd := m.openAuthenticationDialog(msg.Provider, msg.Model, msg.ModelType); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -2382,10 +3230,51 @@ func (m *UI) handleSelectModel(msg dialog.ActionSelectModel) tea.Cmd {
 		return tea.Batch(cmds...)
 	}
 
-	if err := m.com.Workspace.UpdatePreferredModel(config.ScopeGlobal, msg.ModelType, msg.Model); err != nil {
+	// The sign-in placeholder's hand-off: the login just completed, so
+	// reopen the list to pick from the catalog it unlocked.
+	if msg.Model.Model == "" {
+		m.dialog.CloseDialog(dialog.ModelsID)
+		m.dialog.CloseDialog(dialog.OAuthID)
+		return m.openModelsDialog()
+	}
+
+	// A ChatGPT or Grok sign-in swaps the provider's catalog for the one
+	// the account serves, so a model chosen before the flow may no longer
+	// exist afterward. Apply the remembered choice only when the refreshed
+	// catalog still offers it; otherwise reopen the list and say so rather
+	// than silently falling back to a default.
+	if providerID == string(catwalk.InferenceProviderOpenAI) ||
+		providerID == string(catwalk.InferenceProviderXAI) {
+		if !cfg.IsModelAvailable(providerID, msg.Model.Model) {
+			m.dialog.CloseDialog(dialog.ModelsID)
+			cmds = append(cmds, util.ReportError(fmt.Errorf(
+				"%s isn't offered by your %s account; choose another model",
+				msg.Model.Model, cmp.Or(msg.Provider.Name, providerID),
+			)))
+			if cmd := m.openModelsDialog(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			return tea.Batch(cmds...)
+		}
+	}
+
+	// A large pick also switches the session it was made in; other
+	// sessions keep their models.
+	sessionID := ""
+	if msg.ModelType == config.SelectedModelTypeLarge && !isOnboarding {
+		sessionID = m.currentSessionID()
+	}
+	if err := saveModelPick(m.com.Workspace, sessionID, msg.ModelType, msg.Model); err != nil {
 		cmds = append(cmds, util.ReportError(err))
 	} else {
 		if msg.ModelType == config.SelectedModelTypeLarge {
+			// The plan's limits belong to the model in use, so drop the
+			// previous provider's figures at once and read the new
+			// provider's rather than letting them sit until the next poll.
+			// A sign-in ends here too, which is when the limits first
+			// become readable at all.
+			m.usageMeters, m.usageProvider = nil, ""
+			cmds = append(cmds, m.fetchUsage())
 			// Swap the theme live based on the newly selected large
 			// model's provider. Skipped when the provider resolves to
 			// the already-active theme, which avoids a full markdown
@@ -2401,9 +3290,10 @@ func (m *UI) handleSelectModel(msg dialog.ActionSelectModel) tea.Cmd {
 		}
 	}
 
+	note := m.nextMessageNote()
 	cmds = append(cmds, m.updateAgentModelCmd(func() tea.Msg {
 		if err := m.com.Workspace.UpdateAgentModel(context.TODO()); err != nil {
-			return util.ReportError(err)
+			return util.ReportError(err)()
 		}
 
 		var (
@@ -2413,7 +3303,7 @@ func (m *UI) handleSelectModel(msg dialog.ActionSelectModel) tea.Cmd {
 		if catwalkModel := cfg.GetModel(msg.Model.Provider, msg.Model.Model); catwalkModel != nil && catwalkModel.Name != "" {
 			modelName = catwalkModel.Name
 		}
-		modelMsg := fmt.Sprintf("%s model changed to %s", modelType, modelName)
+		modelMsg := fmt.Sprintf("%s model changed to %s%s", modelType, modelName, note)
 
 		return util.NewInfoMsg(modelMsg)
 	}))
@@ -2455,7 +3345,91 @@ func (m *UI) openAuthenticationDialog(provider catwalk.Provider, model config.Se
 		dlg, cmd = dialog.NewOAuthHyper(m.com, isOnboarding, provider, model, modelType)
 	case catwalk.InferenceProviderCopilot:
 		dlg, cmd = dialog.NewOAuthCopilot(m.com, isOnboarding, provider, model, modelType)
+	case catwalk.InferenceProviderOpenAI:
+		providerCfg, _ := m.com.Config().Providers.Get(string(provider.ID))
+		hasAPIKey := providerCfg.HasAPIKey(m.com.Workspace.Resolver())
+		switch {
+		case model.Model == "" || providerCfg.OAuthToken != nil:
+			// The sign-in placeholder, or a re-authentication while the
+			// ChatGPT login is the credential in force.
+			dlg, cmd = dialog.NewOAuthOpenAI(m.com, isOnboarding, provider, model, modelType)
+		case !hasAPIKey:
+			// No credential at all: let the user pick the method.
+			dlg = dialog.NewAuthMethod(m.com, isOnboarding, provider, model, modelType)
+		default:
+			// An API key is the credential in force: edit it.
+			dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
+		}
+	case catwalk.InferenceProviderXAI:
+		providerCfg, _ := m.com.Config().Providers.Get(string(provider.ID))
+		hasAPIKey := providerCfg.HasAPIKey(m.com.Workspace.Resolver())
+		switch {
+		case model.Model == "" || providerCfg.OAuthToken != nil:
+			// The sign-in flow's hand-off, or a re-authentication while
+			// the Grok login is the credential in force.
+			dlg, cmd = dialog.NewOAuthGrok(m.com, isOnboarding, provider, model, modelType)
+		case !hasAPIKey:
+			// No credential at all: let the user pick the method.
+			dlg = dialog.NewAuthMethod(m.com, isOnboarding, provider, model, modelType)
+		default:
+			// An API key is the credential in force: edit it.
+			dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
+		}
 	default:
+		// A provider that declares its own OAuth flow, which is how plugin
+		// providers sign in, gets the generic dialog. One that is already
+		// usable with an API key keeps the key editor.
+		providerCfg, known := m.com.Config().Providers.Get(string(provider.ID))
+		declaredOAuth := known && providerCfg.UsesOAuth()
+		switch {
+		case declaredOAuth && providerCfg.OAuthToken == nil &&
+			providerCfg.HasAPIKey(m.com.Workspace.Resolver()):
+			dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
+		case declaredOAuth:
+			dlg, cmd = dialog.NewOAuthGeneric(m.com, isOnboarding, provider, model, modelType, providerCfg.Auth)
+		default:
+			dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
+		}
+	}
+
+	if m.dialog.ContainsDialog(dlg.ID()) {
+		m.dialog.BringToFront(dlg.ID())
+		return nil
+	}
+
+	m.dialog.OpenDialogWithGrace(dlg)
+	return cmd
+}
+
+// openAuthenticationDialogWithMethod opens the authentication dialog for
+// the method the user chose in the auth method picker. The model the
+// user selected is carried through the OAuth flow so the choice persists;
+// handleSelectModel applies it only when the signed-in catalog still
+// offers it and errors otherwise.
+func (m *UI) openAuthenticationDialogWithMethod(provider catwalk.Provider, model config.SelectedModel, modelType config.SelectedModelType, useOAuth bool) tea.Cmd {
+	isOnboarding := m.state == uiOnboarding
+
+	var (
+		dlg dialog.Dialog
+		cmd tea.Cmd
+	)
+	if useOAuth {
+		switch provider.ID {
+		case catwalk.InferenceProviderOpenAI:
+			dlg, cmd = dialog.NewOAuthOpenAI(m.com, isOnboarding, provider, model, modelType)
+		case catwalk.InferenceProviderXAI:
+			dlg, cmd = dialog.NewOAuthGrok(m.com, isOnboarding, provider, model, modelType)
+		default:
+			if providerCfg, ok := m.com.Config().Providers.Get(string(provider.ID)); ok && providerCfg.UsesOAuth() {
+				dlg, cmd = dialog.NewOAuthGeneric(m.com, isOnboarding, provider, model, modelType, providerCfg.Auth)
+			}
+		}
+	} else {
+		dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
+	}
+	if dlg == nil {
+		// No flow is configured for this provider, so there is nothing to
+		// open: fall back to the key prompt rather than a missing dialog.
 		dlg, cmd = dialog.NewAPIKeyInput(m.com, isOnboarding, provider, model, modelType)
 	}
 
@@ -2496,11 +3470,14 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			m.detailsOpen = !m.detailsOpen
 			m.updateLayoutAndSize()
 			return true
+		case key.Matches(msg, m.keyMap.Chat.ToggleSidebar):
+			if m.canToggleSidebar() {
+				cmds = append(cmds, m.toggleCompactMode())
+				return true
+			}
 		case key.Matches(msg, m.keyMap.Chat.EndFollow):
 			if m.state == uiChat && m.hasSession() {
-				if cmd := m.chat.ScrollToBottomAndSelectLast(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.chat.ScrollToBottomAndSelectLast()
 				return true
 			}
 		case key.Matches(msg, m.keyMap.Chat.TogglePills):
@@ -2532,12 +3509,19 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			cmds = append(cmds, tea.Suspend)
 			return true
 		case key.Matches(msg, m.keyMap.ToggleYolo):
-			yolo := m.toggleYoloMode()
-			status := "disabled"
-			if yolo {
-				status = "enabled"
+			if m.mode == uiInputModePlan {
+				// YOLO has no meaning while planning; activating it
+				// switches straight to YOLO coding.
+				if cmd := m.switchPlanToYolo(); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+				return true
 			}
-			cmds = append(cmds, util.ReportInfo("Yolo mode "+status))
+			if m.toggleMode(permission.PermissionModeYolo) {
+				cmds = append(cmds, util.CmdHandler(util.InfoMsg{Type: util.InfoTypeYolo, Msg: yoloModeBannerMsg}))
+			} else {
+				cmds = append(cmds, util.ReportInfo("Yolo mode disabled"))
+			}
 			return true
 		}
 		return false
@@ -2562,25 +3546,27 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 	// question form to view chat.
 	if m.activeInline != nil && key.Matches(msg, m.keyMap.Tab) {
 		if m.focus == uiFocusEditor {
-			m.focus = uiFocusMain
-			m.activeInline.SetFocused(false)
-			m.chat.Focus()
-			m.chat.SetSelected(m.chat.Len() - 1)
+			m.focusActiveInline(uiFocusMain)
 		} else {
-			m.focus = uiFocusEditor
-			m.activeInline.SetFocused(true)
-			m.chat.Blur()
+			m.focusActiveInline(uiFocusEditor)
 		}
-		m.updateLayoutAndSize()
 		return tea.Batch(cmds...)
 	}
 
 	// Route keys to active inline editor if one is showing.
 	if m.activeInline != nil && m.focus == uiFocusEditor {
 		if done, cmd := m.activeInline.HandleKey(msg); done {
+			prev := m.activeInline
 			m.activeInline = nil
 			m.textarea.Focus()
 			m.updateLayoutAndSize()
+			if cmd != nil {
+				cmds = append(cmds, cmd)
+			} else if cod, ok := prev.(dialog.CmdOnDone); ok {
+				if c := cod.PendingCmd(); c != nil {
+					cmds = append(cmds, c)
+				}
+			}
 		} else {
 			if cmd != nil {
 				cmds = append(cmds, cmd)
@@ -2632,11 +3618,15 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				}
 			}
 
-			if ok := m.attachments.Update(msg); ok {
+			if m.changeAttachments(func() bool { return m.attachments.Update(msg) }) {
 				return tea.Batch(cmds...)
 			}
 
 			switch {
+			case key.Matches(msg, m.keyMap.ShiftTab):
+				if cmd := m.toggleInputMode(); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
 			case key.Matches(msg, m.keyMap.Editor.AddImage):
 				if !m.currentModelSupportsImages() {
 					break
@@ -2654,6 +3644,10 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				cmds = append(cmds, m.pasteTextFromClipboard)
 
 			case key.Matches(msg, m.keyMap.Editor.SendMessage):
+				if m.modeSwitching {
+					cmds = append(cmds, util.ReportInfo("Switching input mode, one moment..."))
+					break
+				}
 				prevHeight := m.textarea.Height()
 				value := m.textarea.Value()
 				if before, ok := strings.CutSuffix(value, "\\"); ok {
@@ -2678,15 +3672,20 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 
 				if m.bangMode && value != "" {
 					m.bangMode = false
-					m.setEditorPrompt(m.yoloModeCached())
+					m.setEditorPrompt(m.permModeCached())
 					m.randomizePlaceholders()
 					m.historyReset()
 					return tea.Batch(m.runShellCommand(value))
 				}
 
 				attachments := m.attachments.List()
-				m.attachments.Reset()
+				m.changeAttachments(func() bool { m.attachments.Reset(); return true })
 				if len(value) == 0 && !message.ContainsTextAttachment(attachments) {
+					// Enter on an empty editor while a ready plan is pending
+					// reopens the dismissed handoff prompt.
+					if m.mode == uiInputModePlan && m.hasSession() && m.planReadySessionID == m.session.ID {
+						m.openPlanHandoff()
+					}
 					return nil
 				}
 
@@ -2774,7 +3773,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 				if m.bangMode && m.bangWasEmpty && msg.Code == tea.KeyBackspace {
 					m.bangMode = false
 					m.bangWasEmpty = false
-					m.setEditorPrompt(m.yoloModeCached())
+					m.setEditorPrompt(m.permModeCached())
 					break
 				}
 
@@ -2791,7 +3790,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 						m.completionsStartIndex = curIdx
 						m.completionsPositionStart = m.completionsPosition()
 						depth, limit := m.com.Config().Options.TUI.Completions.Limits()
-						cmds = append(cmds, m.completions.Open(depth, limit))
+						cmds = append(cmds, m.completions.Open(depth, limit, hostOpenFiles(m.com.Workspace)))
 					}
 				}
 
@@ -2823,7 +3822,7 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 					m.textarea.SetValue(stripped)
 					m.textarea.SetCursorColumn(max(0, col-(len(newVal)-len(stripped))))
 					_ = line // cursor line doesn't change; prefix removed
-					m.setEditorPrompt(m.yoloModeCached())
+					m.setEditorPrompt(m.permModeCached())
 				} else if m.bangMode && newVal == "" && curValue != "" {
 					// Just cleared last character; mark empty, stay in bang mode.
 					m.bangWasEmpty = true
@@ -2860,6 +3859,10 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			}
 		case uiFocusMain:
 			switch {
+			case key.Matches(msg, m.keyMap.ShiftTab):
+				if cmd := m.toggleInputMode(); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
 			case key.Matches(msg, m.keyMap.Tab):
 				m.focus = uiFocusEditor
 				m.sidebarScrollbarVisible = false
@@ -2885,64 +3888,46 @@ func (m *UI) handleKeyPressMsg(msg tea.KeyPressMsg) tea.Cmd {
 			case key.Matches(msg, m.keyMap.Chat.Expand):
 				m.chat.ToggleExpandedSelectedItem()
 			case key.Matches(msg, m.keyMap.Chat.Up):
-				if cmd := m.chat.ScrollByAndAnimate(-1); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.markScrollOnly()
+				m.chat.ScrollBy(-1)
 				if !m.chat.SelectedItemInView() {
 					m.chat.SelectPrev()
-					if cmd := m.chat.ScrollToSelectedAndAnimate(); cmd != nil {
-						cmds = append(cmds, cmd)
-					}
+					m.chat.ScrollToSelected()
 				}
 			case key.Matches(msg, m.keyMap.Chat.Down):
-				if cmd := m.chat.ScrollByAndAnimate(1); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.markScrollOnly()
+				m.chat.ScrollBy(1)
 				if !m.chat.SelectedItemInView() {
 					m.chat.SelectNext()
-					if cmd := m.chat.ScrollToSelectedAndAnimate(); cmd != nil {
-						cmds = append(cmds, cmd)
-					}
+					m.chat.ScrollToSelected()
 				}
 			case key.Matches(msg, m.keyMap.Chat.UpOneItem):
 				m.chat.SelectPrev()
-				if cmd := m.chat.ScrollToSelectedAndAnimate(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.chat.ScrollToSelected()
 			case key.Matches(msg, m.keyMap.Chat.DownOneItem):
 				m.chat.SelectNext()
-				if cmd := m.chat.ScrollToSelectedAndAnimate(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.chat.ScrollToSelected()
 			case key.Matches(msg, m.keyMap.Chat.HalfPageUp):
-				if cmd := m.chat.ScrollByAndAnimate(-m.chat.Height() / 2); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.markScrollOnly()
+				m.chat.ScrollBy(-m.chat.Height() / 2)
 				m.chat.SelectFirstInView()
 			case key.Matches(msg, m.keyMap.Chat.HalfPageDown):
-				if cmd := m.chat.ScrollByAndAnimate(m.chat.Height() / 2); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.markScrollOnly()
+				m.chat.ScrollBy(m.chat.Height() / 2)
 				m.chat.SelectLastInView()
 			case key.Matches(msg, m.keyMap.Chat.PageUp):
-				if cmd := m.chat.ScrollByAndAnimate(-m.chat.Height()); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.markScrollOnly()
+				m.chat.ScrollBy(-m.chat.Height())
 				m.chat.SelectFirstInView()
 			case key.Matches(msg, m.keyMap.Chat.PageDown):
-				if cmd := m.chat.ScrollByAndAnimate(m.chat.Height()); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.markScrollOnly()
+				m.chat.ScrollBy(m.chat.Height())
 				m.chat.SelectLastInView()
 			case key.Matches(msg, m.keyMap.Chat.Home):
-				if cmd := m.chat.ScrollToTopAndAnimate(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.chat.ScrollToTop()
 				m.chat.SelectFirst()
 			case key.Matches(msg, m.keyMap.Chat.End):
-				if cmd := m.chat.ScrollToBottomAndSelectLast(); cmd != nil {
-					cmds = append(cmds, cmd)
-				}
+				m.chat.ScrollToBottomAndSelectLast()
 			default:
 				if ok, cmd := m.chat.HandleKeyMsg(msg); ok {
 					cmds = append(cmds, cmd)
@@ -3003,6 +3988,11 @@ func (m *UI) drawHeader(scr uv.Screen, area uv.Rectangle) {
 		area.Dx(),
 		m.lspErrorCount(),
 		m.hyperCredits,
+		m.usageForCurrentModel(),
+		m.gitBranchLabel(),
+		m.subAgentsRunning,
+		m.backgroundJobs,
+		m.currentContextWindow(),
 	)
 }
 
@@ -3026,7 +4016,8 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		m.updateSidebarScrollState()
 	}
 
-	// Clear the screen first
+	// Clear the screen first. View reuses its canvas between frames, so
+	// nothing may be drawn before this clear.
 	screen.Clear(scr)
 
 	switch m.state {
@@ -3049,10 +4040,8 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 		if m.activeInline != nil {
 			m.activeInline.SetFocused(m.focus == uiFocusEditor)
-			if m.focus == uiFocusEditor {
-				m.inlineCursor = m.activeInline.Draw(scr, layout.editor)
-			} else if qf, ok := m.activeInline.(*dialog.QuestionForm); ok && m.shouldCollapseQuestion(qf) {
-				qf.DrawCollapsed(scr, layout.editor)
+			if collapsed, ok := m.collapsedInlineEditor(); ok {
+				collapsed.DrawCollapsed(scr, layout.editor)
 				m.inlineCursor = nil
 			} else {
 				m.inlineCursor = m.activeInline.Draw(scr, layout.editor)
@@ -3077,10 +4066,8 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 		if m.activeInline != nil {
 			m.activeInline.SetFocused(m.focus == uiFocusEditor)
-			if m.focus == uiFocusEditor {
-				m.inlineCursor = m.activeInline.Draw(scr, layout.editor)
-			} else if qf, ok := m.activeInline.(*dialog.QuestionForm); ok && m.shouldCollapseQuestion(qf) {
-				qf.DrawCollapsed(scr, layout.editor)
+			if collapsed, ok := m.collapsedInlineEditor(); ok {
+				collapsed.DrawCollapsed(scr, layout.editor)
 				m.inlineCursor = nil
 			} else {
 				m.inlineCursor = m.activeInline.Draw(scr, layout.editor)
@@ -3105,6 +4092,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 
 	// Add status and help layer
 	m.status.SetHideHelp(isOnboarding)
+	m.status.SetMode(m.mode, m.permModeCached())
 	m.status.Draw(scr, layout.status)
 
 	// Draw completions popup if open
@@ -3156,12 +4144,7 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 		}
 
 		if m.activeInline != nil {
-			if cur := m.inlineCursor; cur != nil {
-				cur.X++                        // Adjust for app margins
-				cur.Y += m.layout.editor.Min.Y // Inline editor draws from area top
-				return cur
-			}
-			return nil
+			return m.inlineEditorCursor()
 		}
 
 		if m.textarea.Focused() {
@@ -3174,18 +4157,36 @@ func (m *UI) Draw(scr uv.Screen, area uv.Rectangle) *tea.Cursor {
 	return nil
 }
 
+// inlineEditorCursor places the cursor the active inline editor drew
+// on screen, or returns nil when it falls outside the editor area, so a
+// squeezed editor never shows its cursor on the help line or off screen.
+func (m *UI) inlineEditorCursor() *tea.Cursor {
+	cur := m.inlineCursor
+	if cur == nil {
+		return nil
+	}
+	editor := m.layout.editor
+	if cur.X < 0 || cur.X >= editor.Dx() || cur.Y < 0 || cur.Y >= editor.Dy() {
+		return nil
+	}
+	placed := *cur
+	placed.X++               // Adjust for app margins
+	placed.Y += editor.Min.Y // Inline editor draws from area top
+	return &placed
+}
+
 // mouseMode determines the Bubble Tea mouse reporting mode to request for
 // the current frame. When mouse support is disabled via configuration, no
 // mouse mode is requested so the terminal emulator (or tmux) can handle
-// text selection, copy/paste, and scrolling natively. Inline editors need
-// motion events even without a button pressed (e.g. for hover/drag), so
-// they use MouseModeAllMotion; everything else only needs click/drag
-// tracking via MouseModeCellMotion.
-func mouseMode(enabled, inlineActive bool) tea.MouseMode {
+// text selection, copy/paste, and scrolling natively. Inline editors and
+// hoverable dialogs need motion events even without a button pressed (e.g.
+// for hover/drag), so they use MouseModeAllMotion; everything else only
+// needs click/drag tracking via MouseModeCellMotion.
+func mouseMode(enabled, wantsMotion bool) tea.MouseMode {
 	switch {
 	case !enabled:
 		return tea.MouseModeNone
-	case inlineActive:
+	case wantsMotion:
 		return tea.MouseModeAllMotion
 	default:
 		return tea.MouseModeCellMotion
@@ -3199,11 +4200,27 @@ func (m *UI) View() tea.View {
 	if !m.isTransparent {
 		v.BackgroundColor = m.com.Styles.Background
 	}
-	v.MouseMode = mouseMode(m.mouseEnabled, m.activeInline != nil)
+	v.MouseMode = mouseMode(m.mouseEnabled, m.activeInline != nil || m.dialog.HandlesHover())
 	v.ReportFocus = m.caps.ReportFocusEvents
 	v.WindowTitle = "crush " + home.Short(m.com.Workspace.WorkingDir())
 
-	canvas := uv.NewScreenBuffer(m.width, m.height)
+	key, cacheable := m.currentFrameKey()
+	if cacheable {
+		if content, cursor, ok := m.frames.get(key); ok {
+			v.Content = content
+			v.Cursor = cursor
+			m.applyTerminalStatus(&v)
+			return v
+		}
+	}
+
+	// Reuse the canvas between frames: a full-screen buffer is the largest
+	// allocation of a frame. This relies on Draw clearing the screen
+	// before it draws anything.
+	if m.canvas.RenderBuffer == nil || m.canvas.Width() != m.width || m.canvas.Height() != m.height {
+		m.canvas = uv.NewScreenBuffer(m.width, m.height)
+	}
+	canvas := m.canvas
 	v.Cursor = m.Draw(canvas, canvas.Bounds())
 
 	content := strings.ReplaceAll(canvas.Render(), "\r\n", "\n") // normalize newlines
@@ -3216,13 +4233,25 @@ func (m *UI) View() tea.View {
 	content = strings.Join(contentLines, "\n")
 
 	v.Content = content
+	if cacheable {
+		m.storeFrame(key, content, v.Cursor)
+	}
+	m.applyTerminalStatus(&v)
+
+	return v
+}
+
+// applyTerminalStatus attaches the program status, how to resume Crush, and
+// the terminal progress bar while the agent is busy. Kept outside the frame
+// cache so the randomized progress value stays fresh.
+func (m *UI) applyTerminalStatus(v *tea.View) {
+	v.ProgramStatus = m.programStatus()
+	v.ProgramResume = m.programResume()
 	if m.progressBarEnabled && m.sendProgressBar && m.isAgentBusy() {
 		// HACK: use a random percentage to prevent ghostty from hiding it
 		// after a timeout.
 		v.ProgressBar = tea.NewProgressBar(tea.ProgressBarIndeterminate, rand.Intn(100))
 	}
-
-	return v
 }
 
 // ShortHelp implements [help.KeyMap].
@@ -3232,7 +4261,15 @@ func (m *UI) ShortHelp() []key.Binding {
 
 	// When an inline editor is active, show its help.
 	if m.activeInline != nil {
-		return m.activeInline.ShortHelp()
+		if m.focus == uiFocusEditor {
+			return m.activeInline.ShortHelp()
+		}
+		return []key.Binding{
+			m.inlineFocusHelp(),
+			k.Chat.UpDown,
+			k.Chat.PageUp,
+			k.Chat.PageDown,
+		}
 	}
 
 	tab := k.Tab
@@ -3243,14 +4280,13 @@ func (m *UI) ShortHelp() []key.Binding {
 
 	switch m.state {
 	case uiInitialize:
-		binds = append(binds, k.Quit)
 	case uiChat:
 		// Show cancel binding if agent is busy.
 		if m.isAgentBusy() {
 			cancelBinding := k.Chat.Cancel
 			if m.isCanceling {
 				cancelBinding.SetHelp("esc", "press again to cancel")
-			} else if m.promptQueue > 0 {
+			} else if m.promptQueue.ServerQueued() {
 				cancelBinding.SetHelp("esc", "clear queue")
 			}
 			binds = append(binds, cancelBinding)
@@ -3266,9 +4302,14 @@ func (m *UI) ShortHelp() []key.Binding {
 		binds = append(
 			binds,
 			tab,
+			k.ShiftTab,
 			commands,
 			k.Models,
 		)
+
+		if m.canToggleSidebar() {
+			binds = append(binds, k.Chat.ToggleSidebar)
+		}
 
 		switch m.focus {
 		case uiFocusEditor:
@@ -3291,7 +4332,7 @@ func (m *UI) ShortHelp() []key.Binding {
 				k.Chat.PageDown,
 				k.Chat.Copy,
 			)
-			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.promptQueue > 0 {
+			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.promptQueue.Shown() > 0 {
 				binds = append(binds, k.Chat.PillLeft)
 			}
 		}
@@ -3299,9 +4340,10 @@ func (m *UI) ShortHelp() []key.Binding {
 		// TODO: other states
 		// if m.session == nil {
 		// no session selected
-		binds = append(
-			binds,
+		binds = append(binds,
+			k.Tab,
 			commands,
+			k.ShiftTab,
 			k.Models,
 			k.Editor.Newline,
 		)
@@ -3320,7 +4362,24 @@ func (m *UI) ShortHelp() []key.Binding {
 func (m *UI) FullHelp() [][]key.Binding {
 	// When an inline editor is active, show its help.
 	if m.activeInline != nil {
-		return [][]key.Binding{m.activeInline.ShortHelp()}
+		if m.focus == uiFocusEditor {
+			return [][]key.Binding{m.activeInline.ShortHelp()}
+		}
+		return [][]key.Binding{
+			{m.inlineFocusHelp()},
+			{
+				m.keyMap.Chat.UpDown,
+				m.keyMap.Chat.UpDownOneItem,
+				m.keyMap.Chat.PageUp,
+				m.keyMap.Chat.PageDown,
+			},
+			{
+				m.keyMap.Chat.HalfPageUp,
+				m.keyMap.Chat.HalfPageDown,
+				m.keyMap.Chat.Home,
+				m.keyMap.Chat.End,
+			},
+		}
 	}
 
 	var binds [][]key.Binding
@@ -3336,17 +4395,13 @@ func (m *UI) FullHelp() [][]key.Binding {
 
 	switch m.state {
 	case uiInitialize:
-		binds = append(binds,
-			[]key.Binding{
-				k.Quit,
-			})
 	case uiChat:
 		// Show cancel binding if agent is busy.
 		if m.isAgentBusy() {
 			cancelBinding := k.Chat.Cancel
 			if m.isCanceling {
 				cancelBinding.SetHelp("esc", "press again to cancel")
-			} else if m.promptQueue > 0 {
+			} else if m.promptQueue.ServerQueued() {
 				cancelBinding.SetHelp("esc", "clear queue")
 			}
 			binds = append(binds, []key.Binding{cancelBinding})
@@ -3364,6 +4419,7 @@ func (m *UI) FullHelp() [][]key.Binding {
 		mainBinds = append(
 			mainBinds,
 			tab,
+			k.ShiftTab,
 			commands,
 			k.Models,
 			k.Sessions,
@@ -3371,6 +4427,9 @@ func (m *UI) FullHelp() [][]key.Binding {
 		)
 		if hasSession {
 			mainBinds = append(mainBinds, k.Chat.NewSession, k.Chat.EndFollow)
+		}
+		if m.canToggleSidebar() {
+			mainBinds = append(mainBinds, k.Chat.ToggleSidebar)
 		}
 
 		binds = append(binds, mainBinds)
@@ -3436,7 +4495,7 @@ func (m *UI) FullHelp() [][]key.Binding {
 					k.Chat.ClearHighlight,
 				},
 			)
-			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.promptQueue > 0 {
+			if m.pillsExpanded && hasIncompleteTodos(m.session.Todos) && m.promptQueue.Shown() > 0 {
 				binds = append(binds, []key.Binding{k.Chat.PillLeft})
 			}
 		}
@@ -3446,6 +4505,7 @@ func (m *UI) FullHelp() [][]key.Binding {
 			binds = append(
 				binds,
 				[]key.Binding{
+					k.ShiftTab,
 					commands,
 					k.Models,
 					k.Sessions,
@@ -3489,17 +4549,23 @@ func (m *UI) FullHelp() [][]key.Binding {
 	return binds
 }
 
-func (m *UI) currentModelSupportsImages() bool {
-	cfg := m.com.Config()
-	if cfg == nil {
-		return false
+// inlineFocusHelp returns the Tab binding used to restore a blurred inline
+// editor. Collapsible editors provide context-specific wording.
+func (m *UI) inlineFocusHelp() key.Binding {
+	tab := m.keyMap.Tab
+	description := "focus editor"
+	if collapsed, ok := m.activeInline.(dialog.CollapsibleInlineEditor); ok {
+		description = collapsed.CollapsedHelp()
 	}
-	agentCfg, ok := cfg.Agents[config.AgentCoder]
-	if !ok {
-		return false
-	}
-	model := cfg.GetModelByType(agentCfg.Model)
-	return model != nil && model.SupportsImages
+	tab.SetHelp("tab", description)
+	return tab
+}
+
+// attachmentsLimitReached reports whether the current model's attachment
+// limit is already exhausted by the pending attachments.
+func (m *UI) attachmentsLimitReached() bool {
+	max := m.currentModelMaxAttachments()
+	return max > 0 && len(m.attachments.List()) >= max
 }
 
 // toggleCompactMode toggles compact mode between uiChat and uiChatCompact states.
@@ -3511,9 +4577,31 @@ func (m *UI) toggleCompactMode() tea.Cmd {
 		return util.ReportError(err)
 	}
 
+	var cmds []tea.Cmd
+	if m.forceCompactMode && m.focus == uiFocusSidebar {
+		// The sidebar is going away, so focus the editor again to keep key
+		// events routed somewhere useful.
+		m.sidebarScrollbarVisible = false
+		if m.activeInline != nil {
+			m.focusActiveInline(uiFocusEditor)
+		} else {
+			m.focus = uiFocusEditor
+			cmds = append(cmds, m.textarea.Focus())
+		}
+	}
+
 	m.updateLayoutAndSize()
 
-	return nil
+	return tea.Batch(cmds...)
+}
+
+// canToggleSidebar reports whether the sidebar can be shown right now, i.e.
+// a chat session is active and the terminal is large enough for the full
+// layout.
+func (m *UI) canToggleSidebar() bool {
+	return m.state == uiChat && m.hasSession() &&
+		m.width >= compactModeWidthBreakpoint &&
+		m.height >= compactModeHeightBreakpoint
 }
 
 // updateLayoutAndSize updates the layout and sizes of UI components.
@@ -3529,14 +4617,20 @@ func (m *UI) updateLayoutAndSize() {
 		}
 	}
 
-	// First pass sizes components from the current textarea height.
+	// First pass sizes components from their current heights.
+	previousInlineHeight := -1
+	if m.activeInline != nil {
+		previousInlineHeight = m.activeInline.Height(m.editorContentWidth())
+	}
 	m.layout = m.generateLayout(m.width, m.height)
 	prevHeight := m.textarea.Height()
 	m.updateSize()
 
-	// SetWidth can change textarea height due to soft-wrap recalculation.
-	// If that happens, run one reconciliation pass with the new height.
-	if m.textarea.Height() != prevHeight {
+	// SetWidth can change textarea or inline-editor height due to soft-wrap
+	// recalculation. If that happens, reconcile once with the new height.
+	inlineHeightChanged := m.activeInline != nil &&
+		m.activeInline.Height(m.editorContentWidth()) != previousInlineHeight
+	if m.textarea.Height() != prevHeight || inlineHeightChanged {
 		m.layout = m.generateLayout(m.width, m.height)
 		m.updateSize()
 	}
@@ -3552,7 +4646,7 @@ func (m *UI) handleTextareaHeightChange(prevHeight int) tea.Cmd {
 	}
 	m.updateLayoutAndSize()
 	if m.state == uiChat && m.chat.Follow() {
-		return m.chat.ScrollToBottomAndAnimate()
+		m.chat.ScrollToBottom()
 	}
 	return nil
 }
@@ -3628,12 +4722,17 @@ func (m *UI) updateTextareaWithPrevHeight(msg tea.Msg, prevHeight int) tea.Cmd {
 
 // updateSize updates the sizes of UI components based on the current layout.
 func (m *UI) updateSize() {
+	m.invalidateFrames()
+
 	// Set status width
 	m.status.SetWidth(m.layout.status.Dx())
 
 	m.chat.SetSize(m.layout.main.Dx(), m.layout.main.Dy())
 	m.textarea.MaxHeight = TextareaMaxHeight
 	m.textarea.SetWidth(m.layout.editor.Dx())
+	if resizable, ok := m.activeInline.(dialog.ResizableInlineEditor); ok {
+		resizable.SetWidth(m.layout.editor.Dx())
+	}
 	m.renderPills()
 
 	// Handle different app states
@@ -3662,10 +4761,8 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		// frame's width to Height() keeps layout in sync with the
 		// width Draw will use, preventing flicker during fast resize.
 		editorWidth := m.editorContentWidth()
-		if m.focus == uiFocusEditor {
-			editorHeight = m.activeInline.Height(editorWidth)
-		} else if qf, ok := m.activeInline.(*dialog.QuestionForm); ok && m.shouldCollapseQuestion(qf) {
-			editorHeight = qf.CollapsedHeight() + 1
+		if collapsed, ok := m.collapsedInlineEditor(); ok {
+			editorHeight = collapsed.CollapsedHeight() + 1
 		} else {
 			editorHeight = m.activeInline.Height(editorWidth)
 		}
@@ -3734,12 +4831,21 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 		// editor
 		// ------
 		// help
+		// The blank row above the header is the first thing a short
+		// terminal gives up, before any landing content, and only when
+		// the full landing layout does not fit without it.
+		mainRows := appRect.Dy() - landingHeaderHeight - editorHeight
+		modelRows := lipgloss.Height(m.modelInfo(appRect.Dx()))
+		if appRect.Min.Y > area.Min.Y && mainRows < landingFullHeight(modelRows) {
+			appRect.Min.Y--
+		}
 		var headerRect, mainRect image.Rectangle
 		layout.Vertical(
 			layout.Len(landingHeaderHeight),
 			layout.Fill(1),
 		).Split(appRect).Assign(&headerRect, &mainRect)
 		var editorRect image.Rectangle
+		editorHeight := m.fitInlineEditorHeight(editorHeight, mainRect.Dy(), 0)
 		layout.Vertical(
 			layout.Len(mainRect.Dy()-editorHeight),
 			layout.Fill(1),
@@ -3779,6 +4885,7 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			// Add one line gap between header and main content
 			mainRect.Min.Y += 1
 			var editorRect image.Rectangle
+			editorHeight := m.fitInlineEditorHeight(editorHeight, mainRect.Dy(), inlineChatReserve)
 			layout.Vertical(
 				layout.Len(mainRect.Dy()-editorHeight),
 				layout.Fill(1),
@@ -3798,8 +4905,9 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			} else {
 				uiLayout.main = mainRect
 			}
-			// Add bottom margin to main
-			uiLayout.main.Max.Y -= 1
+			// Add bottom margin to main, without inverting a main pane
+			// the editor already squeezed to nothing.
+			uiLayout.main.Max.Y = max(uiLayout.main.Min.Y, uiLayout.main.Max.Y-1)
 			uiLayout.editor = editorRect
 		} else {
 			// Layout
@@ -3808,17 +4916,20 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			// main  |
 			// ------| side
 			// editor|
-			// ----------
-			// help
+			// ------|
+			// help  |
 
 			var mainRect, sideRect image.Rectangle
 			layout.Horizontal(
 				layout.Len(appRect.Dx()-sidebarWidth),
 				layout.Fill(1),
 			).Split(appRect).Assign(&mainRect, &sideRect)
+			sideRect.Max.Y = helpRect.Max.Y - 1
+			uiLayout.status.Max.X = mainRect.Max.X
 			// Add padding left
 			sideRect.Min.X += 1
 			var editorRect image.Rectangle
+			editorHeight := m.fitInlineEditorHeight(editorHeight, mainRect.Dy(), inlineChatReserve)
 			layout.Vertical(
 				layout.Len(mainRect.Dy()-editorHeight),
 				layout.Fill(1),
@@ -3838,13 +4949,43 @@ func (m *UI) generateLayout(w, h int) uiLayout {
 			} else {
 				uiLayout.main = mainRect
 			}
-			// Add bottom margin to main
-			uiLayout.main.Max.Y -= 1
+			// Add bottom margin to main, without inverting a main pane
+			// the editor already squeezed to nothing.
+			uiLayout.main.Max.Y = max(uiLayout.main.Min.Y, uiLayout.main.Max.Y-1)
 			uiLayout.editor = editorRect
 		}
 	}
 
 	return uiLayout
+}
+
+const (
+	// inlineChatReserve is the height kept for the chat above an inline
+	// editor: two rows of messages plus the chat's bottom margin.
+	inlineChatReserve = 3
+	// inlineEditorMinHeight is the height an inline editor keeps before
+	// it gives up rows to the chat reserve, so a question stays usable
+	// on a very short terminal.
+	inlineEditorMinHeight = 3
+)
+
+// fitInlineEditorHeight caps the height of an active inline editor so it
+// never claims more than the space it shares with the pane above it. An
+// editor that fits keeps its full height. One that does not has to scroll
+// anyway, so the pane keeps reserve rows while the editor still has
+// inlineEditorMinHeight; below that the editor wins, but never more than
+// avail. The textarea is sized by its own limits and passes through
+// unchanged.
+func (m *UI) fitInlineEditorHeight(editorHeight, avail, reserve int) int {
+	if m.activeInline == nil {
+		return editorHeight
+	}
+	avail = max(0, avail)
+	if editorHeight <= avail {
+		return max(0, editorHeight)
+	}
+	limit := max(avail-reserve, min(avail, inlineEditorMinHeight))
+	return max(0, min(editorHeight, limit))
 }
 
 // uiLayout defines the positioning of UI elements.
@@ -3906,40 +5047,124 @@ func (m *UI) openEditor(value string) tea.Cmd {
 		if err != nil {
 			return util.ReportError(err)
 		}
-		content, err := os.ReadFile(tmpPath)
-		if err != nil {
-			return util.ReportError(err)
-		}
-		if len(content) == 0 {
-			return util.ReportWarn("Message is empty")
-		}
-		return openEditorMsg{
-			Text: strings.TrimSpace(string(content)),
-		}
+		return editorFileMsg(tmpPath)
 	})
 }
 
-// setEditorPrompt configures the textarea prompt function based on whether
-// yolo mode or bang mode is enabled.
-func (m *UI) setEditorPrompt(yolo bool) {
+// editorFileMsg reads the file the external editor was supposed to write and
+// turns it into the message that replaces the composer text. An emptied buffer
+// yields an empty Text, which clears the composer just like deleting every
+// character in-app does.
+func editorFileMsg(path string) tea.Msg {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return util.ReportError(err)
+	}
+	return openEditorMsg{
+		Text: strings.TrimSpace(string(content)),
+	}
+}
+
+// setPermissionMode writes mode to the workspace and through the
+// permission-mode cache (no re-probe needed), then refreshes the editor
+// prompt. Every permission-mode write goes through here, so the cache is
+// never left trailing the workspace.
+func (m *UI) setPermissionMode(mode permission.PermissionMode) {
+	m.com.Workspace.PermissionSetMode(mode)
+	m.permModeCache.set(mode)
+	// Supersede any in-flight busy/permission probe: its result carries the
+	// old generation and would otherwise overwrite the value we just wrote.
+	// Bump the generation (rather than invalidateBusyCaches, which would
+	// clear the fresh value) so applyBusyState's guard discards and
+	// re-dispatches the stale probe.
+	m.busyFetchGen++
+	m.setEditorPrompt(mode)
+}
+
+// setYolo turns YOLO on or off. Turning it off goes all the way back to
+// normal, so a sysadmin session that declines YOLO really does get its
+// prompts back rather than landing one rung down.
+func (m *UI) setYolo(on bool) {
+	mode := permission.PermissionModeNormal
+	if on {
+		mode = permission.PermissionModeYolo
+	}
+	m.setPermissionMode(mode)
+}
+
+// toggleMode flips the permission mode between target and Normal. It reports
+// whether target is now the active mode.
+func (m *UI) toggleMode(target permission.PermissionMode) (enabled bool) {
+	mode := permission.PermissionModeNormal
+	if m.com.Workspace.PermissionMode() != target {
+		mode = target
+		enabled = true
+	}
+	m.setPermissionMode(mode)
+	return enabled
+}
+
+// permissionModeName is the human-readable name for a permission mode.
+func permissionModeName(mode permission.PermissionMode) string {
+	switch mode {
+	case permission.PermissionModeYolo:
+		return "yolo"
+	case permission.PermissionModeSysadmin:
+		return "sysadmin"
+	default:
+		return "normal"
+	}
+}
+
+// toggleModeAndReport flips the permission mode and announces where it
+// landed. Reaching a mode from the command palette shows the same badge
+// banner as reaching it from the Shift+Tab cycle, so one mode does not
+// announce itself two different ways depending on the road in. Dropping
+// back to normal is ordinary news and reads as such: it names the mode
+// rather than saying "disabled", which is a lie when the toggle landed
+// somewhere rather than switching something off.
+func (m *UI) toggleModeAndReport(target permission.PermissionMode) tea.Cmd {
+	if !m.toggleMode(target) {
+		return util.ReportInfo("Permission mode: " + permissionModeName(permission.PermissionModeNormal))
+	}
+	switch target {
+	case permission.PermissionModeSysadmin:
+		return util.CmdHandler(util.InfoMsg{Type: util.InfoTypeSysadmin, Msg: sysadminModeBannerMsg})
+	case permission.PermissionModeYolo:
+		return util.CmdHandler(util.InfoMsg{Type: util.InfoTypeYolo, Msg: yoloModeBannerMsg})
+	default:
+		return util.ReportInfo("Permission mode: " + permissionModeName(target))
+	}
+}
+
+// setEditorPrompt configures the textarea prompt function based on the current
+// permission mode, or whether plan or bang mode is enabled.
+func (m *UI) setEditorPrompt(mode permission.PermissionMode) {
 	if m.bangMode {
 		m.textarea.SetPromptFunc(4, m.bangPromptFunc)
 		return
 	}
-	if yolo {
-		m.textarea.SetPromptFunc(4, m.yoloPromptFunc)
+	if m.mode == uiInputModePlan {
+		m.textarea.SetPromptFunc(4, m.planPromptFunc)
 		return
 	}
-	m.textarea.SetPromptFunc(4, m.normalPromptFunc)
+	switch mode {
+	case permission.PermissionModeSysadmin:
+		m.textarea.SetPromptFunc(4, m.sysadminPromptFunc)
+	case permission.PermissionModeYolo:
+		m.textarea.SetPromptFunc(4, m.yoloPromptFunc)
+	default:
+		m.textarea.SetPromptFunc(4, m.normalPromptFunc)
+	}
 }
 
-// normalPromptFunc returns the normal editor prompt style ("  > " on first
-// line, "::: " on subsequent lines).
+// normalPromptFunc returns the normal editor prompt style ("> " on the
+// first line, "::: " on subsequent lines).
 func (m *UI) normalPromptFunc(info textarea.PromptInfo) string {
 	t := m.com.Styles
 	if info.LineNumber == 0 {
 		if info.Focused {
-			return "  > "
+			return t.Editor.PromptNormalIconFocused.Render()
 		}
 		return "::: "
 	}
@@ -3947,6 +5172,21 @@ func (m *UI) normalPromptFunc(info textarea.PromptInfo) string {
 		return t.Editor.PromptNormalFocused.Render()
 	}
 	return t.Editor.PromptNormalBlurred.Render()
+}
+
+// planPromptFunc marks planning with a badge beside the editor.
+func (m *UI) planPromptFunc(info textarea.PromptInfo) string {
+	t := m.com.Styles
+	if info.LineNumber == 0 {
+		if info.Focused {
+			return t.Editor.PromptPlanIconFocused.Render()
+		}
+		return t.Editor.PromptPlanIconBlurred.Render()
+	}
+	if info.Focused {
+		return t.Editor.PromptPlanDotsFocused.Render()
+	}
+	return t.Editor.PromptPlanDotsBlurred.Render()
 }
 
 // yoloPromptFunc returns the yolo mode editor prompt style with warning icon
@@ -3980,6 +5220,167 @@ func (m *UI) bangPromptFunc(info textarea.PromptInfo) string {
 		return t.Editor.PromptBangDotsFocused.Render()
 	}
 	return t.Editor.PromptBangDotsBlurred.Render()
+}
+
+// toggleInputMode advances the Shift+Tab cycle (code -> plan -> YOLO -> code),
+// reading the position off the current state. Sysadmin is palette-only.
+func (m *UI) toggleInputMode() tea.Cmd {
+	if m.isAgentBusy() || m.modeSwitching {
+		return util.ReportWarn("Agent is busy, please wait before switching input mode...")
+	}
+	if m.mode == uiInputModePlan {
+		// Second step: plan -> YOLO coding. A permissive mode carried into
+		// plan keeps its rung rather than being knocked down to plain YOLO.
+		if !m.yoloActive() {
+			m.setYolo(true)
+		}
+		return m.setInputMode(uiInputModeCode)
+	}
+	if m.yoloActive() {
+		// Third step: YOLO, or a palette-chosen sysadmin, back to code.
+		m.setYolo(false)
+		return util.CmdHandler(util.InfoMsg{Type: util.InfoTypeCode, Msg: codeModeBannerMsg})
+	}
+	return m.setInputMode(uiInputModePlan)
+}
+
+// switchPlanToYolo handles activating YOLO while in plan mode: YOLO is a
+// coding concern, so instead of a "plan + yolo" state the UI switches
+// straight to the coder with YOLO enabled. Activation is idempotent — YOLO
+// carried into plan mode stays on, and the user ends up in full YOLO mode
+// either way.
+func (m *UI) switchPlanToYolo() tea.Cmd {
+	if m.isAgentBusy() || m.modeSwitching {
+		return util.ReportWarn("Agent is busy, please wait before switching input mode...")
+	}
+	// Idempotent by design: a sysadmin session carried into plan mode keeps
+	// its mode rather than being knocked down to plain YOLO.
+	if !m.yoloActive() {
+		m.setYolo(true)
+	}
+	return m.setInputMode(uiInputModeCode)
+}
+
+// Mode banner copy shown in the status bar after switching modes.
+const (
+	planModeBannerMsg     = "Plan with Crush before generating any code."
+	yoloModeBannerMsg     = "System level commands stay blocked. The rest run unprompted."
+	sysadminModeBannerMsg = "All commands are unblocked. Use wisely."
+	codeModeBannerMsg     = "Back to coding. Tools that need permission ask first."
+)
+
+func (m *UI) setInputMode(target uiInputMode) tea.Cmd {
+	agentID := config.AgentPlan
+	if target == uiInputModeCode {
+		agentID = config.AgentCoder
+	}
+
+	// The permission mode is orthogonal to the input mode, so report it
+	// alongside the mode instead of treating a YOLO-enabled coder as plain
+	// "code".
+	perm := permission.PermissionModeNormal
+	if target == uiInputModeCode {
+		perm = m.permModeCached()
+	}
+
+	// The agent switch is an HTTP round-trip in client/server mode, so it
+	// runs off the update loop together with the model update. The mode and
+	// editor prompt only change once the switch succeeds (applyModeSwitch),
+	// so a failed switch never leaves the editor claiming a mode the
+	// server's active agent does not match.
+	m.modeSwitching = true
+	return func() tea.Msg {
+		err := m.com.Workspace.AgentSetMain(agentID)
+		if err == nil {
+			err = m.com.Workspace.UpdateAgentModel(context.Background())
+		}
+		return modeSwitchedMsg{
+			mode: target,
+			perm: perm,
+			err:  err,
+		}
+	}
+}
+
+// applyModeSwitch finalizes an input-mode switch once the backend has
+// settled. On error the previous mode is kept so the editor never claims a
+// mode the server's active agent does not match.
+func (m *UI) applyModeSwitch(msg modeSwitchedMsg) []tea.Cmd {
+	if msg.err != nil {
+		return []tea.Cmd{util.ReportError(msg.err)}
+	}
+	m.mode = msg.mode
+	m.modeAdopted = false
+	// Supersede any in-flight busy probe: it may have read the agent from
+	// before this switch, and followMainAgent would then switch back.
+	m.busyFetchGen++
+	m.setEditorPrompt(m.permModeCached())
+	var cmds []tea.Cmd
+	if msg.continueSessionID != "" && m.session != nil && m.session.ID == msg.continueSessionID {
+		cmds = append(cmds, m.sendMessageInternal("Implement the plan.", true))
+	}
+	switch {
+	case msg.mode == uiInputModePlan:
+		cmds = append(cmds, util.CmdHandler(util.InfoMsg{Type: util.InfoTypePlan, Msg: planModeBannerMsg}))
+	case msg.perm == permission.PermissionModeSysadmin:
+		cmds = append(cmds, util.CmdHandler(util.InfoMsg{Type: util.InfoTypeSysadmin, Msg: sysadminModeBannerMsg}))
+	case msg.perm == permission.PermissionModeYolo:
+		cmds = append(cmds, util.CmdHandler(util.InfoMsg{Type: util.InfoTypeYolo, Msg: yoloModeBannerMsg}))
+	default:
+		cmds = append(cmds, util.CmdHandler(util.InfoMsg{Type: util.InfoTypeCode, Msg: codeModeBannerMsg}))
+	}
+	return cmds
+}
+
+// modeSwitchedMsg reports that the async agent switch started by
+// setInputMode has finished (successfully or not).
+type modeSwitchedMsg struct {
+	continueSessionID string
+	mode              uiInputMode
+	perm              permission.PermissionMode
+	err               error
+}
+
+// followMainAgent adopts the input mode of the workspace's main agent and
+// reports whether the mode changed. Every client of a server workspace
+// shares that agent, so this is how a switch another client made shows
+// here. It never switches the agent itself, and it leaves the mode alone
+// while this client's own switch is in flight or when the agent is unknown,
+// as with a server too old to report it.
+func (m *UI) followMainAgent(agent string) bool {
+	if m.modeSwitching {
+		return false
+	}
+	mode := m.mode
+	switch agent {
+	case config.AgentCoder:
+		mode = uiInputModeCode
+	case config.AgentPlan:
+		mode = uiInputModePlan
+	}
+	if mode == m.mode {
+		return false
+	}
+	m.mode = mode
+	m.modeAdopted = true
+	return true
+}
+
+// sysadminPromptFunc returns the sysadmin mode editor prompt style with red
+// warning icon and red dots.
+func (m *UI) sysadminPromptFunc(info textarea.PromptInfo) string {
+	t := m.com.Styles
+	if info.LineNumber == 0 {
+		if info.Focused {
+			return t.Editor.PromptSysadminIconFocused.Render()
+		} else {
+			return t.Editor.PromptSysadminIconBlurred.Render()
+		}
+	}
+	if info.Focused {
+		return t.Editor.PromptSysadminDotsFocused.Render()
+	}
+	return t.Editor.PromptSysadminDotsBlurred.Render()
 }
 
 // closeCompletions closes the completions popup and resets state.
@@ -4019,6 +5420,9 @@ func (m *UI) insertFileCompletion(path string) tea.Cmd {
 	fileCmd := func() tea.Msg {
 		if !m.currentModelSupportsImages() && common.IsImagePath(path) {
 			return util.NewWarnMsg("The current model does not support image attachments")
+		}
+		if !m.currentModelSupportsAudio() && common.IsAudioPath(path) {
+			return util.NewWarnMsg("The current model does not support audio attachments")
 		}
 
 		absPath, _ := filepath.Abs(path)
@@ -4101,6 +5505,9 @@ func (m *UI) insertMCPResourceCompletion(item completions.ResourceCompletionValu
 		if !m.currentModelSupportsImages() && strings.HasPrefix(mimeType, "image/") {
 			return util.NewWarnMsg("The current model does not support image attachments")
 		}
+		if !m.currentModelSupportsAudio() && strings.HasPrefix(mimeType, "audio/") {
+			return util.NewWarnMsg("The current model does not support audio attachments")
+		}
 
 		return message.Attachment{
 			FilePath: item.URI,
@@ -4147,6 +5554,15 @@ func (m *UI) isAgentBusy() bool {
 		return true
 	}
 	return m.agentBusyCache.val
+}
+
+// nextMessageNote tells the user a model change made mid-run skips the
+// running turn.
+func (m *UI) nextMessageNote() string {
+	if m.isAgentBusy() {
+		return " (applies to your next message)"
+	}
+	return ""
 }
 
 // hasSession returns true if there is an active session with a valid ID.
@@ -4213,45 +5629,68 @@ func (m *UI) cacheSidebarLogo(width int) {
 // model from the same theme family would otherwise pay the full cost of
 // invalidating the markdown renderer cache and re-rendering the entire
 // transcript for no visible change.
+// A theme explicitly selected in the config always wins, so provider
+// changes never discard the user's choice. An active host theme wins too:
+// the provider's theme is only recorded, to revert to once the host clears
+// its theme.
 func (m *UI) applyThemeForProvider(providerID string) {
+	// A theme the user explicitly selected always wins over the
+	// per-provider default, so provider or session changes never discard
+	// their choice. The in-memory flag covers client/server mode, where
+	// the config round-trip may not surface the selection right away.
+	if m.userThemeSelected || common.ThemeNameFromConfig(m.com.Config()) != "" {
+		return
+	}
 	key := styles.ThemeKeyForProvider(providerID)
 	if key == m.themeKey {
 		return
 	}
 	m.themeKey = key
-	m.applyTheme(styles.ThemeForProvider(providerID))
+	if m.hostTheme.active {
+		return
+	}
+	m.applyTheme(styles.ThemeForKey(key))
 }
 
 // applyTheme replaces the active styles with the given theme, drops the
-// shared markdown renderer cache, and refreshes every component that
-// caches style data.
+// shared style caches, and refreshes every component that caches style
+// data.
 func (m *UI) applyTheme(s styles.Styles) {
 	*m.com.Styles = s
-	common.InvalidateMarkdownRendererCache()
+	common.InvalidateStyleCaches()
 	m.refreshStyles()
+	m.chat.Restyle()
+}
+
+// previewTheme shows a theme from an open theme dialog, saving the theme in
+// effect beforehand so closing the dialog can restore it.
+func (m *UI) previewTheme(s styles.Styles) {
+	if m.preThemeStyles == nil {
+		saved := m.com.Styles.Clone()
+		m.preThemeStyles = &saved
+	}
+	m.applyTheme(s)
 }
 
 // refreshStyles pushes the current *m.com.Styles into every subcomponent
 // that copies or pre-renders style-dependent values at construction time.
+// Callers are responsible for invalidating chat render caches.
 func (m *UI) refreshStyles() {
 	t := m.com.Styles
+	m.invalidateSkillItems()
+	m.sidebarFiles = sidebarFilesCache{}
 	m.header.refresh()
 	if m.layout.sidebar.Dx() > 0 {
 		m.cacheSidebarLogo(m.layout.sidebar.Dx())
 	}
 	m.textarea.SetStyles(t.Editor.Textarea)
 	m.completions.SetStyles(t.Completions.Normal, t.Completions.Focused, t.Completions.Match)
-	m.attachments.Renderer().SetStyles(
-		t.Attachments.Normal,
-		t.Attachments.Deleting,
-		t.Attachments.Image,
-		t.Attachments.Text,
-		t.Attachments.Skill,
-		t.Attachments.Remove,
-	)
-	m.todoSpinner.Style = t.Pills.TodoSpinner
+	m.attachments.SetStyles(t.Attachments)
 	m.status.help.Styles = t.Help
-	m.chat.InvalidateRenderCaches()
+	m.dialog.RefreshStyles()
+	if r, ok := m.activeInline.(dialog.StyleRefresher); ok {
+		r.RefreshStyles()
+	}
 }
 
 // attachSkill reads a skill's content by ID and returns it as a markdown
@@ -4278,29 +5717,102 @@ func (m *UI) attachSkill(skillID, name string) tea.Cmd {
 	}
 }
 
+// openThemeNewDialog opens the new theme naming dialog. The new theme
+// inherits its palette from the currently active theme.
+func (m *UI) openThemeNewDialog() {
+	if m.dialog.ContainsDialog(dialog.ThemeNewID) {
+		m.dialog.BringToFront(dialog.ThemeNewID)
+		return
+	}
+	base := common.ThemeNameFromConfig(m.com.Config())
+	m.dialog.OpenDialog(dialog.NewThemeNew(m.com, base))
+}
+
+// openThemeDialog opens the theme picker dialog.
+func (m *UI) openThemeDialog() {
+	if m.dialog.ContainsDialog(dialog.ThemeID) {
+		m.dialog.BringToFront(dialog.ThemeID)
+		return
+	}
+	themeDialog := dialog.NewTheme(m.com)
+	m.dialog.OpenDialog(themeDialog)
+}
+
+// openThemeEditorDialog opens the theme editor dialog for the given theme.
+// An empty themeName edits the currently active theme.
+func (m *UI) openThemeEditorDialog(themeName string) {
+	if m.dialog.ContainsDialog(dialog.ThemeEditorID) {
+		m.dialog.BringToFront(dialog.ThemeEditorID)
+		return
+	}
+	themeDialog := dialog.NewThemeEditor(m.com, themeName)
+	m.dialog.OpenDialog(themeDialog)
+}
+
+// ensureSession makes sure a session is active, creating one if none is. It
+// returns a command that loads the freshly created session (nil when a session
+// already existed) and an error if creation failed. It mutates UI state, so
+// callers must run on the Update goroutine.
+func (m *UI) ensureSession() (tea.Cmd, error) {
+	if m.hasSession() {
+		return nil, nil
+	}
+	newSession, err := m.com.Workspace.CreateSession(context.Background(), "New Session")
+	if err != nil {
+		return nil, err
+	}
+	if m.forceCompactMode {
+		m.isCompact = true
+	}
+	var cmd tea.Cmd
+	if newSession.ID != "" {
+		m.session = &newSession
+		cmd = m.loadSession(newSession.ID)
+	}
+	m.setState(uiChat, m.focus)
+	return cmd, nil
+}
+
 // sendMessage sends a message with the given content and attachments.
 func (m *UI) sendMessage(content string, attachments ...message.Attachment) tea.Cmd {
+	return m.sendMessageInternal(content, false, attachments...)
+}
+
+// sendMessageInternal can hide a generated continuation from the chat.
+func (m *UI) sendMessageInternal(content string, hidden bool, attachments ...message.Attachment) tea.Cmd {
 	if err := m.com.Workspace.AgentReadyErr(); err != nil {
 		return util.ReportError(err)
 	}
 
-	// Start the turn timer.
-	common.StartTurn()
+	// Any new prompt supersedes a pending, unconfirmed plan.
+	m.setPlanReadyPending("")
+	m.turnOutcome = ""
 
 	var cmds []tea.Cmd
-	if !m.hasSession() {
-		newSession, err := m.com.Workspace.CreateSession(context.Background(), "New Session")
-		if err != nil {
-			return util.ReportError(err)
+	loadCmd, err := m.ensureSession()
+	if err != nil {
+		return util.ReportError(err)
+	}
+	if loadCmd != nil {
+		cmds = append(cmds, loadCmd)
+	}
+
+	// A queued prompt belongs in the queue pill and keeps the running
+	// turn's spinner and clock. A fresh turn gets its own, from now.
+	sessionID := m.currentSessionID()
+	queued := m.turnInFlight(sessionID)
+	// Loading an idle session freezes ghost spinners; sending unfreezes.
+	m.animClock.frozen = false
+	if !queued {
+		common.StartTurn(sessionID)
+		echo := content
+		echoAttachments := attachments
+		if hidden {
+			echo, echoAttachments = "", nil
 		}
-		if m.forceCompactMode {
-			m.isCompact = true
+		if m.showPendingTurn(sessionID, echo, echoAttachments) {
+			m.chat.ScrollToBottom()
 		}
-		if newSession.ID != "" {
-			m.session = &newSession
-			cmds = append(cmds, m.loadSession(newSession.ID))
-		}
-		m.setState(uiChat, m.focus)
 	}
 
 	ctx := context.Background()
@@ -4312,8 +5824,8 @@ func (m *UI) sendMessage(content string, attachments ...message.Attachment) tea.
 		return nil
 	})
 
-	// Capture session ID to avoid race with main goroutine updating m.session.
-	sessionID := m.session.ID
+	// sessionID is captured above, before the commands below run, so it
+	// cannot race the main goroutine updating m.session.
 	// Optimistically mark the agent busy: the prompt we are about to submit
 	// either starts a run or is enqueued behind one. This keeps esc pressed
 	// right after enter routing to cancelAgent instead of reading a stale
@@ -4323,21 +5835,77 @@ func (m *UI) sendMessage(content string, attachments ...message.Attachment) tea.
 	m.agentBusyCache.set(true)
 	m.busyFetchGen++
 	m.invalidatePromptQueue()
+	// A prompt sent behind a busy turn shows in the queue pill right away
+	// rather than once the agent has built its run and enqueued it. Hidden
+	// prompts never show, matching the server's list.
+	var pendingID uint64
+	if queued && !hidden {
+		pendingID = m.promptQueue.Add(content)
+		m.updateLayoutAndSize()
+	}
 	cmds = append(cmds, func() tea.Msg {
 		// AgentRun is fire-and-forget: it returns once the prompt has
 		// been accepted (HTTP 202) or synchronously with a validation
 		// or transport error. Run failures and cancellation surface
 		// through SSE-derived events, not this return value.
-		err := m.com.Workspace.AgentRun(context.Background(), sessionID, content, attachments...)
-		if err != nil && !errors.Is(err, context.Canceled) {
-			return util.InfoMsg{
-				Type: util.InfoTypeError,
-				Msg:  fmt.Sprintf("%v", err),
-			}
+		runCtx := context.Background()
+		if hidden {
+			runCtx = message.WithHiddenUserMessage(runCtx)
 		}
-		return agentRunSubmittedMsg{}
+		err := m.com.Workspace.AgentRun(runCtx, sessionID, content, attachments...)
+		if errors.Is(err, context.Canceled) {
+			err = nil
+		}
+		return agentRunSubmittedMsg{sessionID: sessionID, pendingID: pendingID, err: err}
 	})
 	return tea.Batch(cmds...)
+}
+
+// handleChannelMessage injects a channel event pushed by an MCP server into a
+// session so the agent reacts to it on its next turn. The rendered <channel>
+// element is already validated and escaped by the mcp package. If no session is
+// active yet, one is created so a pushed event is never silently dropped; if the
+// agent is busy, AgentRun enqueues the message and it is picked up on the next
+// step.
+//
+// Injection is skipped entirely when the workspace routes channel events
+// itself (client/server mode): the server injects each event exactly once,
+// and injecting here as well would duplicate the turn once per attached
+// client. The injected turn still reaches this client through the normal
+// session/message event stream.
+func (m *UI) handleChannelMessage(ev mcp.Event) tea.Cmd {
+	if m.com.Workspace.RoutesChannelEvents() {
+		return nil
+	}
+	if ev.ChannelMessage == "" || !m.com.Workspace.AgentIsReady() {
+		return nil
+	}
+	loadCmd, err := m.ensureSession()
+	if err != nil {
+		slog.Debug("Failed to create session for channel message", "error", err)
+		return nil
+	}
+	if !m.hasSession() {
+		slog.Debug("Channel message dropped: no active session after ensureSession", "channel", ev.Name)
+		return loadCmd
+	}
+	// The coordinator sets the channel binding during the turn
+	// (syncSessionChannel), so there is no need to write it here —
+	// doing so would race with the coordinator's own write and
+	// publish a duplicate session update.
+	sessionID := m.session.ID
+	channel := ev.Name
+	content := ev.ChannelMessage
+	runCmd := func() tea.Msg {
+		if err := m.com.Workspace.AgentRunChannel(context.Background(), channel, sessionID, content); err != nil {
+			slog.Debug("Failed to inject channel message", "error", err, "session", sessionID)
+		}
+		return nil
+	}
+	if loadCmd != nil {
+		return tea.Batch(loadCmd, runCmd)
+	}
+	return runCmd
 }
 
 // runShellCommand executes a shell command server-side without triggering
@@ -4373,15 +5941,18 @@ func (m *UI) runShellCommandInternal(command string, isFirstMessage bool) tea.Cm
 	sessionID := m.session.ID
 	contentWidth := min(m.layout.main.Dx()-2, 120)
 
+	if m.liveBangRuns == nil {
+		m.liveBangRuns = make(map[bangRun]int)
+	}
+	m.liveBangRuns[bangRun{sessionID, command}]++
+
 	// Append a pending shell item immediately so the user sees feedback.
 	pendingItem := chat.NewPendingShellItem(m.com.Styles, command)
+	// Bang mode runs without the agent, so re-enable the animation clock
+	// that a non-busy session reload may have frozen.
+	m.animClock.frozen = false
 	m.chat.AppendMessages(pendingItem)
-	if cmd := m.chat.ScrollToBottomAndAnimate(); cmd != nil {
-		cmds = append(cmds, cmd)
-	}
-	if cmd := pendingItem.StartAnimation(); cmd != nil {
-		cmds = append(cmds, cmd)
-	}
+	m.chat.ScrollToBottom()
 
 	// Stream output via channel. The progress callback writes chunks
 	// to streamCh; a reader cmd converts them to shellStreamMsg values.
@@ -4407,6 +5978,7 @@ func (m *UI) runShellCommandInternal(command string, isFirstMessage bool) tea.Cm
 
 	ctx, cancel := context.WithCancel(context.Background())
 	m.bangCancel = cancel
+	m.turnOutcome = ""
 
 	cmds = append(cmds, func() tea.Msg {
 		resp, err := m.com.Workspace.AgentRunShellCommand(ctx, sessionID, command, contentWidth, onProgress, isFirstMessage)
@@ -4475,12 +6047,11 @@ func (m *UI) cancelAgent() tea.Cmd {
 		return m.dispatchBusyRefresh()
 	}
 
-	// Queued prompts pending: esc clears the queue. Decide from the cached
-	// count (event-driven) instead of a synchronous workspace probe.
-	if m.promptQueue > 0 {
+	// Queued prompts pending: esc clears the queue, decided from the cached
+	// queue rather than a synchronous workspace probe.
+	if m.promptQueue.ServerQueued() {
 		m.com.Workspace.AgentClearQueue(m.session.ID)
-		m.promptQueue = 0
-		m.promptQueueItems = nil
+		m.promptQueue.ClearServer()
 		m.promptQueueCheckedAt = time.Now()
 		// Bump the queue generation so a fetch started before this clear
 		// cannot land and repopulate the pill we just emptied.
@@ -4518,10 +6089,26 @@ func (m *UI) openDialog(id string) tea.Cmd {
 		if cmd := m.openNotificationsDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case dialog.MCPTogglesID:
+		if cmd := m.openMCPTogglesDialog(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	case dialog.SkillsTogglesID:
+		if cmd := m.openSkillsTogglesDialog(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	case dialog.FilePickerID:
 		if cmd := m.openFilesDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
+	case dialog.ThemeID:
+		m.openThemeDialog()
+	case dialog.ThemeNewID:
+		m.openThemeNewDialog()
+	case dialog.ThemeEditorID:
+		m.openThemeEditorDialog("")
+	case dialog.ChannelsID:
+		m.openChannelsDialog()
 	case dialog.QuitID:
 		if cmd := m.openQuitDialog(); cmd != nil {
 			cmds = append(cmds, cmd)
@@ -4545,7 +6132,7 @@ func (m *UI) openQuitDialog() tea.Cmd {
 		return nil
 	}
 
-	quitDialog := dialog.NewQuit(m.com)
+	quitDialog := dialog.NewQuit(m.com, m.runningSubAgents())
 	m.dialog.OpenDialog(quitDialog)
 	return nil
 }
@@ -4583,14 +6170,16 @@ func (m *UI) openCommandsDialog() tea.Cmd {
 		sessionID = m.session.ID
 	}
 	hasTodos := hasSession && hasIncompleteTodos(m.session.Todos)
-	hasQueue := m.promptQueue > 0
+	hasQueue := m.promptQueue.Shown() > 0
 
 	// Get plugin commands and app.
 	pluginCommands := plugin.RegisteredCommands()
 	var pluginApp *plugin.App
-	pluginApp = m.com.Workspace.PluginApp()
+	if len(pluginCommands) > 0 {
+		pluginApp = m.com.Workspace.PluginApp()
+	}
 
-	commands, err := dialog.NewCommands(m.com, sessionID, hasSession, hasTodos, hasQueue, m.customCommands, m.mcpPrompts, pluginCommands, pluginApp)
+	commands, err := dialog.NewCommands(m.com, sessionID, hasSession, hasTodos, hasQueue, m.isTransparent, m.customCommands, m.mcpPrompts, pluginCommands, pluginApp)
 	if err != nil {
 		return util.ReportError(err)
 	}
@@ -4626,6 +6215,16 @@ func (m *UI) openNotificationsDialog() tea.Cmd {
 	notificationsDialog := dialog.NewNotifications(m.com)
 	m.dialog.OpenDialog(notificationsDialog)
 	return nil
+}
+
+// openChannelsDialog opens the channels management dialog.
+func (m *UI) openChannelsDialog() {
+	if m.dialog.ContainsDialog(dialog.ChannelsID) {
+		m.dialog.BringToFront(dialog.ChannelsID)
+		return
+	}
+	channelsDialog := dialog.NewChannels(m.com, m.mcpStates)
+	m.dialog.OpenDialog(channelsDialog)
 }
 
 // openSessionsDialog opens the sessions dialog. If the dialog is already open,
@@ -4673,6 +6272,11 @@ func (m *UI) openFilesDialog() tea.Cmd {
 
 // openPermissionsDialog opens the permissions dialog for a permission request.
 func (m *UI) openPermissionsDialog(perm permission.PermissionRequest) tea.Cmd {
+	// CRUSH_PERMISSIONS_PIPED=1: another client (an editor Crush runs in)
+	// shows the prompts and answers them, so this UI doesn't ask twice.
+	if piped, _ := strconv.ParseBool(os.Getenv("CRUSH_PERMISSIONS_PIPED")); piped {
+		return nil
+	}
 	// Close any existing permissions dialog first.
 	m.dialog.CloseDialog(dialog.PermissionsID)
 
@@ -4700,8 +6304,7 @@ func (m *UI) openPluginDialog(dialogID string) tea.Cmd {
 		return util.ReportError(fmt.Errorf("unknown plugin dialog: %s", dialogID))
 	}
 
-	var pluginApp *plugin.App
-	pluginApp = m.com.Workspace.PluginApp()
+	pluginApp := m.com.Workspace.PluginApp()
 
 	pluginDialog, err := factory(pluginApp)
 	if err != nil {
@@ -4728,24 +6331,33 @@ func (m *UI) handlePluginAction(action plugin.PluginAction, pluginApp *plugin.Ap
 
 // openBatchFormDialog activates a tabbed multi-question form in
 // the editor area. Single questions render without tabs or confirm.
-func (m *UI) openBatchFormDialog(batch question.Request) {
+// It reports whether it opened a form, which it doesn't for a batch
+// the open form already shows.
+func (m *UI) openBatchFormDialog(batch question.Request) bool {
 	// Close any existing question form first to prevent stacking.
 	if qf, ok := m.activeInline.(*dialog.QuestionForm); ok && qf != nil {
+		// The server re-sends a pending batch whenever a client reports
+		// its session; keep the form already showing it so the answers
+		// typed so far survive.
+		if qf.BatchID == batch.ID {
+			return false
+		}
 		m.activeInline = nil
 	}
 
 	form := dialog.NewQuestionForm(m.com.Styles, batch)
 	form.OnAnswer = func(responses []question.Answer) {
-		m.com.Workspace.QuestionAnswer(responses)
+		m.com.Workspace.QuestionAnswer(batch.ID, responses)
 	}
 	form.OnCancel = func() {
-		m.com.Workspace.QuestionCancel()
+		m.com.Workspace.QuestionCancel(batch.ID)
 	}
 	m.activeInline = form
 	m.textarea.Blur()
 	m.focus = uiFocusEditor
 	m.activeInline.SetFocused(true)
 	m.updateLayoutAndSize()
+	return true
 }
 
 // handleQuestionNotification dismisses an open question form when
@@ -4771,14 +6383,20 @@ func (m *UI) editorContentWidth() int {
 	if m.state == uiChat && !m.isCompact {
 		width -= 30 // sidebar column
 	}
-	return width
+	return max(0, width)
 }
 
-// shouldCollapseQuestion reports whether a question form should render
-// in its collapsed one-line view. This is true only when the form is
-// unfocused and would consume more than half the terminal height.
-func (m *UI) shouldCollapseQuestion(qf *dialog.QuestionForm) bool {
-	return m.focus != uiFocusEditor && m.height > 0 && qf.Height(m.editorContentWidth()) > m.height*2/5
+// collapsedInlineEditor returns the active inline editor when it should use
+// its compact representation while chat has focus.
+func (m *UI) collapsedInlineEditor() (dialog.CollapsibleInlineEditor, bool) {
+	if m.focus == uiFocusEditor {
+		return nil, false
+	}
+	collapsible, ok := m.activeInline.(dialog.CollapsibleInlineEditor)
+	if !ok || !collapsible.ShouldCollapse(m.editorContentWidth(), m.height) {
+		return nil, false
+	}
+	return collapsible, true
 }
 
 // handlePermissionNotification updates tool items when permission state changes.
@@ -4787,7 +6405,7 @@ func (m *UI) handlePermissionNotification(notification permission.PermissionNoti
 		if permItem, ok := toolItem.(chat.ToolMessageItem); ok {
 			if notification.Granted {
 				permItem.SetStatus(chat.ToolStatusRunning)
-			} else {
+			} else if !notification.Cancelled {
 				permItem.SetStatus(chat.ToolStatusAwaitingPermission)
 			}
 		}
@@ -4796,7 +6414,7 @@ func (m *UI) handlePermissionNotification(notification permission.PermissionNoti
 	// If this notification reflects a final resolution (granted or denied),
 	// dismiss any open permissions dialog whose tool call ID matches. This
 	// covers the case where another client resolved the request remotely.
-	if !notification.Granted && !notification.Denied {
+	if !notification.Granted && !notification.Denied && !notification.Cancelled {
 		return
 	}
 	if d := m.dialog.Dialog(dialog.PermissionsID); d != nil {
@@ -4806,23 +6424,121 @@ func (m *UI) handlePermissionNotification(notification permission.PermissionNoti
 	}
 }
 
+// handlePlanHandoff checks whether a completed run in plan mode contained the
+// plan-ready sentinel marker and, if so, opens the plan handoff dialog.
+func (m *UI) handlePlanHandoff(rc notify.RunComplete) tea.Cmd {
+	if m.mode != uiInputModePlan {
+		return nil
+	}
+	if rc.Error != "" || rc.Cancelled {
+		return nil
+	}
+	if m.session == nil || rc.SessionID != m.session.ID {
+		return nil
+	}
+	if !common.PlanReadyMarkerPresent(rc.Text) {
+		slog.Debug("Plan run completed without ready marker", "session_id", rc.SessionID)
+		return nil
+	}
+	m.setPlanReadyPending(rc.SessionID)
+	if _, ok := m.activeInline.(*dialog.PlanHandoffInline); ok {
+		return nil
+	}
+	m.openPlanHandoff()
+	return nil
+}
+
+// resetPlanModeState drops any pending plan handoff and switches back to the
+// default input mode (code, or plan when options.default_mode says so). Used
+// when the UI moves to a different session, since plan mode is scoped to the
+// session it was enabled in. A mode followed from another client is kept:
+// the agent is shared, so switching it back would end planning in the
+// client that enabled it.
+func (m *UI) resetPlanModeState() tea.Cmd {
+	m.setPlanReadyPending("")
+	if _, ok := m.activeInline.(*dialog.PlanHandoffInline); ok {
+		m.activeInline = nil
+		m.textarea.Focus()
+	}
+	target := uiInputModeCode
+	if cfg := m.com.Config(); cfg != nil && cfg.Options.StartsInPlanMode() {
+		target = uiInputModePlan
+	}
+	if m.mode == target || m.modeAdopted {
+		return nil
+	}
+	// The backend rejects agent switches while a run is active (409). When
+	// one is, keep the mode as-is: the server's active agent still matches
+	// what the editor shows, and the next Shift+Tab lands back in code mode
+	// once the run finishes.
+	if m.isAgentBusy() {
+		return nil
+	}
+	return m.setInputMode(target)
+}
+
+// setPlanReadyPending records (or clears, with an empty ID) the session that
+// has an unconfirmed ready plan.
+func (m *UI) setPlanReadyPending(sessionID string) {
+	m.planReadySessionID = sessionID
+}
+
+// openPlanHandoff replaces the textarea with the inline "switch to code"
+// prompt. Dismissing it keeps the pending plan, so the prompt can be reopened
+// by pressing enter on an empty editor while still in plan mode.
+func (m *UI) openPlanHandoff() {
+	inline := dialog.NewPlanHandoffInline(m.com)
+	inline.OnConfirm = func(yolo bool) tea.Cmd {
+		// The handoff asks a yes/no question about YOLO, so answer it
+		// literally: declining drops the session back to normal.
+		if m.yoloActive() != yolo {
+			m.setYolo(yolo)
+		}
+		m.setPlanReadyPending("")
+		sessionID := m.session.ID
+		cmd := m.setInputMode(uiInputModeCode)
+		return func() tea.Msg {
+			result := cmd()
+			if switched, ok := result.(modeSwitchedMsg); ok {
+				switched.continueSessionID = sessionID
+				return switched
+			}
+			return result
+		}
+	}
+	inline.OnRequestChanges = func(feedback string) tea.Cmd {
+		return m.sendMessage(feedback)
+	}
+	m.activeInline = inline
+	m.textarea.Blur()
+	m.focus = uiFocusEditor
+	m.activeInline.SetFocused(true)
+	if m.status != nil {
+		m.updateLayoutAndSize()
+	}
+}
+
 // handleAgentNotification translates domain agent events into desktop
 // notifications using the UI notification backend.
 func (m *UI) handleAgentNotification(n notify.Notification) tea.Cmd {
 	var cmds []tea.Cmd
 	switch n.Type {
 	case notify.TypeAgentFinished:
-		common.StopTurn()
 		cmds = append(cmds, m.sendNotification(notification.Notification{
 			Title:   "Crush is waiting...",
 			Message: fmt.Sprintf("Agent's turn completed in \"%s\"", n.SessionTitle),
 		}))
+		// Show what the stored balance says right away, and fetch again:
+		// the refresh for the turn's last response is only kicked off once
+		// its request finishes, so it may still be in flight here.
+		m.updateHyperCredits()
 		if m.com.IsHyper() {
 			cmds = append(cmds, m.fetchHyperCredits())
 		}
 	case notify.TypeAgentError:
 		// Terminal edge like TypeAgentFinished; fall through to the
 		// busy/queue refresh below.
+		m.endPendingTurn(n.SessionID)
 	case notify.TypeReAuthenticate:
 		return m.handleReAuthenticate(n.ProviderID)
 	case notify.TypeAWSSSOAuth:
@@ -4914,6 +6630,10 @@ func (m *UI) newSession() tea.Cmd {
 		return nil
 	}
 
+	planCmd := m.resetPlanModeState()
+	m.turnOutcome = ""
+	// A load still in flight must not bring the session back.
+	m.abandonSessionLoad()
 	m.session = nil
 	m.sidebarOffset = 0
 	m.sessionFiles = nil
@@ -4924,8 +6644,7 @@ func (m *UI) newSession() tea.Cmd {
 	m.chat.ClearMessages()
 	m.pillsExpanded = false
 	m.pillsAutoExpanded = false
-	m.promptQueue = 0
-	m.promptQueueItems = nil
+	m.promptQueue.Reset()
 	m.promptQueueCheckedAt = time.Now()
 	m.invalidateBusyCaches()
 	m.invalidatePromptQueue()
@@ -4933,6 +6652,7 @@ func (m *UI) newSession() tea.Cmd {
 	m.historyReset()
 	agenttools.ResetCache()
 	return tea.Batch(
+		planCmd,
 		func() tea.Msg {
 			m.com.Workspace.LSPStopAll(context.Background())
 			return nil
@@ -4960,7 +6680,7 @@ func (m *UI) checkBangModeAfterPaste() {
 	m.textarea.SetValue(stripped)
 	col := m.textarea.Column()
 	m.textarea.SetCursorColumn(max(0, col-(len(val)-len(stripped))))
-	m.setEditorPrompt(m.yoloModeCached())
+	m.setEditorPrompt(m.permModeCached())
 }
 
 // handlePasteMsg handles a paste message.
@@ -5006,7 +6726,7 @@ func (m *UI) handlePasteMsg(msg tea.PasteMsg) tea.Cmd {
 			if _, err := os.Stat(path); os.IsNotExist(err) {
 				return false
 			}
-			if !common.IsImagePath(path) {
+			if !common.IsImagePath(path) && !common.IsAudioPath(path) {
 				return false
 			}
 		}
@@ -5018,8 +6738,11 @@ func (m *UI) handlePasteMsg(msg tea.PasteMsg) tea.Cmd {
 		m.checkBangModeAfterPaste()
 		return cmd
 	}
-	if !m.currentModelSupportsImages() {
+	if !m.currentModelSupportsImages() && slices.ContainsFunc(paths, common.IsImagePath) {
 		return util.ReportWarn("The current model does not support image attachments")
+	}
+	if !m.currentModelSupportsAudio() && slices.ContainsFunc(paths, common.IsAudioPath) {
+		return util.ReportWarn("The current model does not support audio attachments")
 	}
 
 	var cmds []tea.Cmd
@@ -5187,42 +6910,52 @@ func (m *UI) drawSessionDetails(scr uv.Screen, area uv.Rectangle) {
 	height := area.Dy() - s.CompactDetails.View.GetVerticalFrameSize()
 
 	title := s.CompactDetails.Title.Width(width).MaxHeight(2).Render(m.session.Title)
-	blocks := []string{
-		title,
-		"",
-		m.modelInfo(width),
-		"",
-	}
-
-	detailsHeader := lipgloss.JoinVertical(
-		lipgloss.Left,
-		blocks...,
-	)
-
 	version := s.CompactDetails.Version.Width(width).AlignHorizontal(lipgloss.Right).Render(version.Version)
 
+	// Spacers go first when the terminal is short, so the sections keep
+	// as many rows as possible. The sections normally leave a spare row
+	// so the panel stops short of the editor; a short terminal spends it
+	// on an item too.
+	detailsHeader := lipgloss.JoinVertical(lipgloss.Left, title, "", m.modelInfo(width), "")
 	remainingHeight := height - lipgloss.Height(detailsHeader) - lipgloss.Height(version)
+	sectionChrome := 3 // section title, spacing and the spare row
+	if remainingHeight < 3 {
+		detailsHeader = lipgloss.JoinVertical(lipgloss.Left, title, m.modelInfo(width))
+		remainingHeight = height - lipgloss.Height(detailsHeader) - lipgloss.Height(version)
+		sectionChrome = 2
+	}
 
 	const maxSectionWidth = 50
-	sectionWidth := max(1, min(maxSectionWidth, width/4-2)) // account for spacing between sections
-	maxItemsPerSection := remainingHeight - 3               // Account for section title and spacing
+	// Subagents take the leading column when any exist, since a running
+	// subagent is the one thing here that changes while you watch.
+	subAgents := m.subAgentStatuses()
+	columns := 4
+	if len(subAgents) > 0 {
+		columns++
+	}
+	sectionWidth := max(1, min(maxSectionWidth, (width-(columns-1))/columns)) // one space between columns
+	maxItemsPerSection := remainingHeight - sectionChrome
 
-	lspSection := m.lspInfo(sectionWidth, maxItemsPerSection, false)
-	mcpSection := m.mcpInfo(sectionWidth, maxItemsPerSection, false)
-	skillsSection := m.skillsInfo(sectionWidth, maxItemsPerSection, false)
-	filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false)
-	sections := lipgloss.JoinHorizontal(lipgloss.Top, filesSection, " ", lspSection, " ", mcpSection, " ", skillsSection)
+	var sections string
+	if maxItemsPerSection >= 1 {
+		lspSection := m.lspInfo(sectionWidth, maxItemsPerSection, false)
+		mcpSection := m.mcpInfo(sectionWidth, maxItemsPerSection, false)
+		skillsSection := m.skillsInfo(sectionWidth, maxItemsPerSection, false)
+		filesSection := m.filesInfo(m.com.Workspace.WorkingDir(), sectionWidth, maxItemsPerSection, false)
+		sections = lipgloss.JoinHorizontal(lipgloss.Top, filesSection, " ", lspSection, " ", mcpSection, " ", skillsSection)
+		if len(subAgents) > 0 {
+			sections = lipgloss.JoinHorizontal(lipgloss.Top, m.subAgentsInfo(subAgents, sectionWidth, maxItemsPerSection, false), " ", sections)
+		}
+		sections = lipgloss.NewStyle().MaxWidth(width).MaxHeight(remainingHeight).Render(sections)
+	}
+	body := []string{detailsHeader, version}
+	if sections != "" {
+		body = []string{detailsHeader, sections, version}
+	}
 	uv.NewStyledString(
 		s.CompactDetails.View.
 			Width(area.Dx()).
-			Render(
-				lipgloss.JoinVertical(
-					lipgloss.Left,
-					detailsHeader,
-					sections,
-					version,
-				),
-			),
+			Render(lipgloss.JoinVertical(lipgloss.Left, body...)),
 	).Draw(scr, area)
 }
 
@@ -5253,27 +6986,23 @@ func (m *UI) runMCPPrompt(clientID, promptID string, arguments map[string]string
 	return tea.Sequence(cmds...)
 }
 
-func (m *UI) handleStateChanged(event mcp.Event) tea.Cmd {
+// handleStateChanged reacts to an MCP state change: the memoized sidebar
+// states refresh off-thread (an authoritative re-fetch rather than the event
+// payload, so a missed field cannot drift), the coordinator rebuilds to pick
+// up newly registered tools, and the MCP prompts reload.
+func (m *UI) handleStateChanged(event mcp.Event) []tea.Cmd {
 	previous := m.mcpStates[event.Name]
-	toolRegistryChanged := previous.Counts.Tools != event.Counts.Tools ||
-		(previous.State == mcp.StateConnected) != (event.State == mcp.StateConnected)
-
-	previous.Name = event.Name
-	previous.State = event.State
-	previous.Error = event.Error
-	previous.Counts = event.Counts
-	m.mcpStates[event.Name] = previous
-
-	refreshState := func() tea.Msg {
-		return mcpStateChangedMsg{
-			states: m.com.Workspace.MCPGetStates(),
-		}
+	if previous.Counts.Tools == event.Counts.Tools && (previous.State == mcp.StateConnected) == (event.State == mcp.StateConnected) {
+		return []tea.Cmd{m.requestMCPRefresh(), m.loadMCPrompts}
 	}
-	if !toolRegistryChanged {
-		return refreshState
+	return []tea.Cmd{
+		m.requestMCPRefresh(),
+		m.updateAgentModelCmd(func() tea.Msg {
+			m.com.Workspace.UpdateAgentModel(context.Background())
+			return nil
+		}),
+		m.loadMCPrompts,
 	}
-
-	return m.updateAgentModelCmd(refreshState)
 }
 
 func handleMCPPromptsEvent(ws workspace.Workspace, name string) tea.Cmd {
@@ -5337,4 +7066,35 @@ func renderLogo(t *styles.Styles, compact, hyper bool, width int) string {
 		Width:        width,
 		Hyper:        hyper,
 	})
+}
+
+// markDispatchRunning puts the dispatch item for this label back into its
+// working state after its subagent was reopened with a follow-up. A label
+// can be reused, and only its latest dispatch is the one reopened.
+func (m *UI) markDispatchRunning(label string) {
+	if label == "" {
+		return
+	}
+	for i := m.chat.Len() - 1; i >= 0; i-- {
+		item, ok := m.chat.MessageItemAt(i).(*chat.AgentToolMessageItem)
+		if ok && item.DispatchLabel() == label {
+			item.MarkDispatchRunning()
+			break
+		}
+	}
+	m.animClock.frozen = false
+}
+
+// markDispatchReported stops the spinner on the agent_dispatch item that
+// launched the subagent with this label.
+func (m *UI) markDispatchReported(label string) {
+	if label == "" {
+		return
+	}
+	for i := range m.chat.Len() {
+		item, ok := m.chat.MessageItemAt(i).(*chat.AgentToolMessageItem)
+		if ok && item.DispatchLabel() == label {
+			item.MarkDispatchReported()
+		}
+	}
 }

@@ -24,6 +24,7 @@ type CreateMessageParams struct {
 	Role             MessageRole
 	Parts            []ContentPart
 	Model            string
+	ModelName        string
 	Provider         string
 	IsSummaryMessage bool
 }
@@ -49,6 +50,9 @@ type Service interface {
 	Update(ctx context.Context, message Message) error
 	Get(ctx context.Context, id string) (Message, error)
 	List(ctx context.Context, sessionID string) ([]Message, error)
+	// ListFromSummary returns the messages at or after summaryMessageID,
+	// which is all a compacted session still sends.
+	ListFromSummary(ctx context.Context, sessionID, summaryMessageID string) ([]Message, error)
 	ListUserMessages(ctx context.Context, sessionID string) ([]Message, error)
 	ListAllUserMessages(ctx context.Context) ([]Message, error)
 	GetLastAssistantMessage(ctx context.Context, sessionID string) (Message, error)
@@ -103,10 +107,11 @@ type pendingState struct {
 }
 
 // flushBaseline is the compact projection of a flushed [Message] that
-// [shouldFlushNow] compares against. Pending state lives for as long
-// as the process does, so it retains this instead of the whole
-// Message: a finished stream would otherwise pin its parts — reasoning
-// text, tool inputs, tool results — on the heap forever.
+// [shouldFlushNow] compares against. Pending state is only dropped
+// once its message finishes, so an abandoned stream keeps it for as
+// long as the process lives. It retains this instead of the whole
+// Message so such a stream does not pin its parts — reasoning text,
+// tool inputs, tool results — on the heap forever.
 type flushBaseline struct {
 	toolCallsFinished   []bool
 	reasoningFinishedAt int64
@@ -147,9 +152,18 @@ func WithDebounce(d time.Duration) ServiceOption {
 	}
 }
 
+// CoalesceKey lets a newer UpdatedEvent snapshot replace an undelivered
+// older one for the same message, bounding what a slow subscriber holds.
+func CoalesceKey(ev pubsub.Event[Message]) string {
+	if ev.Type != pubsub.UpdatedEvent {
+		return ""
+	}
+	return ev.Payload.ID
+}
+
 func NewService(q db.Querier, opts ...ServiceOption) Service {
 	s := &service{
-		Broker:   pubsub.NewBroker[Message](),
+		Broker:   pubsub.NewCoalescingBroker(CoalesceKey),
 		q:        q,
 		debounce: defaultUpdateDebounce,
 		pending:  make(map[string]*pendingState),
@@ -205,6 +219,7 @@ func (s *service) Create(ctx context.Context, sessionID string, params CreateMes
 		Role:             string(params.Role),
 		Parts:            string(partsJSON),
 		Model:            sql.NullString{String: string(params.Model), Valid: true},
+		ModelName:        sql.NullString{String: params.ModelName, Valid: params.ModelName != ""},
 		Provider:         sql.NullString{String: params.Provider, Valid: params.Provider != ""},
 		IsSummaryMessage: isSummary,
 	})
@@ -394,11 +409,21 @@ func (s *service) flushOne(ctx context.Context, id string, syncCaller bool) erro
 		// caller, the user expects that delta to land too.
 		wasDirty := p.dirty
 		if !wasDirty {
-			// Nothing left to write, so drop the snapshot. Pending
-			// entries outlive the streams that created them; holding
-			// latest here would pin every finished message's parts
-			// for the life of the process.
+			// Nothing left to write, so drop the snapshot. An entry
+			// for an unfinished message can outlive its stream;
+			// holding latest here would pin that message's parts
+			// until the entry is removed.
 			p.latest = Message{}
+
+			// A finished message needs no baseline: any later update
+			// for it is terminal and flushes synchronously against a
+			// fresh entry. Drop the entry so the map does not grow
+			// with every message ever streamed. The identity check
+			// guards against an entry that Delete removed and Update
+			// recreated while this write was running.
+			if err == nil && p.timer == nil && snap.IsFinished() && s.pending[id] == p {
+				delete(s.pending, id)
+			}
 		}
 		s.mu.Unlock()
 
@@ -437,8 +462,11 @@ func (s *service) write(ctx context.Context, msg Message) error {
 	if err := s.q.UpdateMessage(ctx, db.UpdateMessageParams{
 		ID:                      msg.ID,
 		Parts:                   string(parts),
+		ModelName:               sql.NullString{String: msg.ModelName, Valid: msg.ModelName != ""},
 		PrismModelID:            sql.NullString{String: msg.PrismModelID, Valid: msg.PrismModelID != ""},
 		PrismModelName:          sql.NullString{String: msg.PrismModelName, Valid: msg.PrismModelName != ""},
+		PrismModelEffortID:      sql.NullString{String: msg.PrismModelEffortID, Valid: msg.PrismModelEffortID != ""},
+		PrismModelEffortName:    sql.NullString{String: msg.PrismModelEffortName, Valid: msg.PrismModelEffortName != ""},
 		PrismHypercreditSavings: nullableFloat(msg.PrismHypercreditSavings),
 		PrismDollarSavings:      nullableFloat(msg.PrismDollarSavings),
 		FinishedAt:              finishedAt,
@@ -521,6 +549,32 @@ func (s *service) List(ctx context.Context, sessionID string) ([]Message, error)
 	return messages, nil
 }
 
+func (s *service) ListFromSummary(ctx context.Context, sessionID, summaryMessageID string) ([]Message, error) {
+	if summaryMessageID == "" {
+		return s.List(ctx, sessionID)
+	}
+	dbMessages, err := s.q.ListMessagesBySessionFromSummary(ctx, db.ListMessagesBySessionFromSummaryParams{
+		SessionID: sessionID,
+		ID:        summaryMessageID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// No rows means the summary message is gone; fall back to the whole
+	// session rather than sending nothing.
+	if len(dbMessages) == 0 {
+		return s.List(ctx, sessionID)
+	}
+	messages := make([]Message, len(dbMessages))
+	for i, dbMessage := range dbMessages {
+		messages[i], err = s.fromDBItem(dbMessage)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return messages, nil
+}
+
 func (s *service) ListUserMessages(ctx context.Context, sessionID string) ([]Message, error) {
 	dbMessages, err := s.q.ListUserMessagesBySession(ctx, sessionID)
 	if err != nil {
@@ -570,12 +624,15 @@ func (s *service) fromDBItem(item db.Message) (Message, error) {
 		Role:                    MessageRole(item.Role),
 		Parts:                   parts,
 		Model:                   item.Model.String,
+		ModelName:               item.ModelName.String,
 		Provider:                item.Provider.String,
 		CreatedAt:               item.CreatedAt,
 		UpdatedAt:               item.UpdatedAt,
 		IsSummaryMessage:        item.IsSummaryMessage != 0,
 		PrismModelID:            item.PrismModelID.String,
 		PrismModelName:          item.PrismModelName.String,
+		PrismModelEffortID:      item.PrismModelEffortID.String,
+		PrismModelEffortName:    item.PrismModelEffortName.String,
 		PrismHypercreditSavings: floatPtr(item.PrismHypercreditSavings),
 		PrismDollarSavings:      floatPtr(item.PrismDollarSavings),
 	}, nil
@@ -584,14 +641,15 @@ func (s *service) fromDBItem(item db.Message) (Message, error) {
 type partType string
 
 const (
-	reasoningType    partType = "reasoning"
-	textType         partType = "text"
-	imageURLType     partType = "image_url"
-	binaryType       partType = "binary"
-	toolCallType     partType = "tool_call"
-	toolResultType   partType = "tool_result"
-	finishType       partType = "finish"
-	shellCommandType partType = "shell_command"
+	reasoningType      partType = "reasoning"
+	textType           partType = "text"
+	imageURLType       partType = "image_url"
+	binaryType         partType = "binary"
+	toolCallType       partType = "tool_call"
+	toolResultType     partType = "tool_result"
+	finishType         partType = "finish"
+	shellCommandType   partType = "shell_command"
+	subAgentReportType partType = "sub_agent_report"
 )
 
 type partWrapper struct {
@@ -627,6 +685,8 @@ func marshalParts(parts []ContentPart) ([]byte, error) {
 			typ = finishType
 		case ShellCommand:
 			typ = shellCommandType
+		case SubAgentReport:
+			typ = subAgentReportType
 		default:
 			return nil, fmt.Errorf("unknown part type: %T", part)
 		}
@@ -639,78 +699,63 @@ func marshalParts(parts []ContentPart) ([]byte, error) {
 	return json.Marshal(wrappedParts)
 }
 
-func unmarshalParts(data []byte) ([]ContentPart, error) {
-	temp := []json.RawMessage{}
+// rawPartWrapper is [partWrapper] for decoding: the payload stays encoded
+// until the type tag says what to decode it into.
+type rawPartWrapper struct {
+	Type partType        `json:"type"`
+	Data json.RawMessage `json:"data"`
+}
 
-	if err := json.Unmarshal(data, &temp); err != nil {
+func unmarshalParts(data []byte) ([]ContentPart, error) {
+	// One pass gets every type tag and its still-encoded payload. Splitting
+	// into []json.RawMessage first would walk the same bytes twice.
+	var wrapped []rawPartWrapper
+	if err := json.Unmarshal(data, &wrapped); err != nil {
 		return nil, err
 	}
 
-	parts := make([]ContentPart, 0)
-
-	for _, rawPart := range temp {
-		var wrapper struct {
-			Type partType        `json:"type"`
-			Data json.RawMessage `json:"data"`
-		}
-
-		if err := json.Unmarshal(rawPart, &wrapper); err != nil {
+	parts := make([]ContentPart, 0, len(wrapped))
+	for _, w := range wrapped {
+		part, err := unmarshalPart(w.Type, w.Data)
+		if err != nil {
 			return nil, err
 		}
-
-		switch wrapper.Type {
-		case reasoningType:
-			part := ReasoningContent{}
-			if err := json.Unmarshal(wrapper.Data, &part); err != nil {
-				return nil, err
-			}
-			parts = append(parts, part)
-		case textType:
-			part := TextContent{}
-			if err := json.Unmarshal(wrapper.Data, &part); err != nil {
-				return nil, err
-			}
-			parts = append(parts, part)
-		case imageURLType:
-			part := ImageURLContent{}
-			if err := json.Unmarshal(wrapper.Data, &part); err != nil {
-				return nil, err
-			}
-			parts = append(parts, part)
-		case binaryType:
-			part := BinaryContent{}
-			if err := json.Unmarshal(wrapper.Data, &part); err != nil {
-				return nil, err
-			}
-			parts = append(parts, part)
-		case toolCallType:
-			part := ToolCall{}
-			if err := json.Unmarshal(wrapper.Data, &part); err != nil {
-				return nil, err
-			}
-			parts = append(parts, part)
-		case toolResultType:
-			part := ToolResult{}
-			if err := json.Unmarshal(wrapper.Data, &part); err != nil {
-				return nil, err
-			}
-			parts = append(parts, part)
-		case finishType:
-			part := Finish{}
-			if err := json.Unmarshal(wrapper.Data, &part); err != nil {
-				return nil, err
-			}
-			parts = append(parts, part)
-		case shellCommandType:
-			part := ShellCommand{}
-			if err := json.Unmarshal(wrapper.Data, &part); err != nil {
-				return nil, err
-			}
-			parts = append(parts, part)
-		default:
-			return nil, fmt.Errorf("unknown part type: %s", wrapper.Type)
-		}
+		parts = append(parts, part)
 	}
 
 	return parts, nil
+}
+
+// unmarshalPart decodes a single part's payload according to its type tag.
+func unmarshalPart(typ partType, data json.RawMessage) (ContentPart, error) {
+	switch typ {
+	case reasoningType:
+		return decodePart[ReasoningContent](data)
+	case textType:
+		return decodePart[TextContent](data)
+	case imageURLType:
+		return decodePart[ImageURLContent](data)
+	case binaryType:
+		return decodePart[BinaryContent](data)
+	case toolCallType:
+		return decodePart[ToolCall](data)
+	case toolResultType:
+		return decodePart[ToolResult](data)
+	case finishType:
+		return decodePart[Finish](data)
+	case shellCommandType:
+		return decodePart[ShellCommand](data)
+	case subAgentReportType:
+		return decodePart[SubAgentReport](data)
+	default:
+		return nil, fmt.Errorf("unknown part type: %s", typ)
+	}
+}
+
+func decodePart[T ContentPart](data json.RawMessage) (ContentPart, error) {
+	var part T
+	if err := json.Unmarshal(data, &part); err != nil {
+		return nil, err
+	}
+	return part, nil
 }
