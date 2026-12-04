@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,7 +33,7 @@ func runList(binaryPath string) error {
 	}
 
 	// Run the binary with --list-plugins flag.
-	listCmd := exec.Command(binaryPath, "--list-plugins")
+	listCmd := exec.CommandContext(context.Background(), binaryPath, "--list-plugins")
 	output, err := listCmd.CombinedOutput()
 	if err != nil {
 		// If the flag doesn't exist, it's a vanilla Crush or old version.

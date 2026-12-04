@@ -199,7 +199,7 @@ func (a *App) LoadConfig(name string, target any) error {
 	}
 
 	rv := reflect.ValueOf(target)
-	if rv.Kind() != reflect.Ptr || rv.IsNil() {
+	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return fmt.Errorf("target must be a non-nil pointer to a struct")
 	}
 

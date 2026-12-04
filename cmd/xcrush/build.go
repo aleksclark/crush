@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -236,7 +237,7 @@ require (
 
 	// Run go mod tidy.
 	fmt.Println("Running go mod tidy...")
-	tidyCmd := exec.Command("go", "mod", "tidy")
+	tidyCmd := exec.CommandContext(context.Background(), "go", "mod", "tidy")
 	tidyCmd.Dir = tmpDir
 	tidyCmd.Stdout = os.Stdout
 	tidyCmd.Stderr = os.Stderr
@@ -260,7 +261,7 @@ require (
 	}
 	buildArgs = append(buildArgs, "-o", outputPath, ".")
 
-	buildCmd := exec.Command("go", buildArgs...)
+	buildCmd := exec.CommandContext(context.Background(), "go", buildArgs...)
 	buildCmd.Dir = tmpDir
 	buildCmd.Stdout = os.Stdout
 	buildCmd.Stderr = os.Stderr

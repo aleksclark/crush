@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"sync"
 
 	"charm.land/fantasy"
@@ -13,6 +12,8 @@ import (
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/plugin"
+	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 )
 
 // SubAgentRunnerAdapter adapts coordinator sub-agent execution to plugin.SubAgentRunner.
@@ -76,6 +77,7 @@ func (a *SubAgentRunnerAdapter) RunSubAgent(ctx context.Context, opts plugin.Sub
 
 	// Create a temporary agent config for the sub-agent.
 	agentCfg := config.Agent{
+		Model:        config.SelectedModelTypeLarge,
 		Name:         opts.Name,
 		AllowedTools: allowedTools,
 	}
@@ -87,55 +89,28 @@ func (a *SubAgentRunnerAdapter) RunSubAgent(ctx context.Context, opts plugin.Sub
 	}
 
 	// Create sub-agent session.
-	toolCallID := fmt.Sprintf("subagent-%s", opts.Name)
+	toolCallID := "subagent-" + uuid.NewString()
 	agentToolSessionID := c.sessions.CreateAgentToolSessionID(messageID, toolCallID)
 	session, err := c.sessions.CreateTaskSession(ctx, agentToolSessionID, sessionID, "SubAgent: "+opts.Name)
 	if err != nil {
 		return "", fmt.Errorf("create session: %w", err)
 	}
 
-	// Get model config.
-	model := subAgent.Model()
-	maxTokens := model.CatwalkCfg.DefaultMaxTokens
-	if model.ModelCfg.MaxTokens != 0 {
-		maxTokens = model.ModelCfg.MaxTokens
-	}
+	c.permissions.InheritAutoApproval(sessionID, session.ID)
 
-	providerCfg, ok := c.cfg.Config().Providers.Get(model.ModelCfg.Provider)
-	if !ok {
-		return "", errors.New("model provider not configured")
+	call, err := c.subAgentCall(subAgent, session.ID, opts.Prompt)
+	if err != nil {
+		return "", err
 	}
-
-	// Run the sub-agent.
-	result, err := subAgent.Run(ctx, SessionAgentCall{
-		SessionID:        session.ID,
-		Prompt:           opts.Prompt,
-		MaxOutputTokens:  maxTokens,
-		ProviderOptions:  getProviderOptions(model, providerCfg),
-		Temperature:      model.ModelCfg.Temperature,
-		TopP:             model.ModelCfg.TopP,
-		TopK:             model.ModelCfg.TopK,
-		FrequencyPenalty: model.ModelCfg.FrequencyPenalty,
-		PresencePenalty:  model.ModelCfg.PresencePenalty,
-	})
+	done := c.trackSubSession(session.ID)
+	result, err := subAgent.Run(ctx, call)
+	done()
+	c.askToSignInAgain(err, call.Model)
 	if err != nil {
 		return "", fmt.Errorf("run sub-agent: %w", err)
 	}
-
-	// Update parent session with cost.
-	updatedSession, err := c.sessions.Get(ctx, session.ID)
-	if err != nil {
-		return "", fmt.Errorf("get session: %w", err)
-	}
-	parentSession, err := c.sessions.Get(ctx, sessionID)
-	if err != nil {
-		return "", fmt.Errorf("get parent session: %w", err)
-	}
-
-	parentSession.Cost += updatedSession.Cost
-	_, err = c.sessions.Save(ctx, parentSession)
-	if err != nil {
-		return "", fmt.Errorf("save parent session: %w", err)
+	if err := c.updateParentSessionCost(ctx, session.ID, sessionID); err != nil {
+		return result.Response.Content.Text(), nil
 	}
 
 	return result.Response.Content.Text(), nil
@@ -153,127 +128,30 @@ func (c *coordinator) getAllToolNames(ctx context.Context) []string {
 
 // buildSubAgentWithPrompt builds a sub-agent with a custom system prompt.
 func (c *coordinator) buildSubAgentWithPrompt(ctx context.Context, systemPrompt string, agent config.Agent) (SessionAgent, error) {
-	large, small, err := c.buildAgentModels(ctx, true)
+	p, err := c.newPrompt("task", prompt.WithWorkingDir(c.cfg.WorkingDir()))
 	if err != nil {
 		return nil, err
 	}
-
-	largeProviderCfg, _ := c.cfg.Config().Providers.Get(large.ModelCfg.Provider)
-	result := NewSessionAgent(SessionAgentOptions{
-		LargeModel:           large,
-		SmallModel:           small,
-		SystemPromptPrefix:   largeProviderCfg.SystemPromptPrefix,
-		SystemPrompt:         "",
-		IsSubAgent:           true, // isSubAgent
-		DisableAutoSummarize: c.cfg.Config().Options.DisableAutoSummarize,
-		IsYolo:               c.permissions.SkipRequests(),
-		Sessions:             c.sessions,
-		Messages:             c.messages,
-		Tools:                nil,
-		Notify:               c.notify,
-	})
-
-	// Build tools for the sub-agent.
-	subAgentTools, err := c.buildSubAgentTools(ctx, agent)
+	var ready errgroup.Group
+	result, err := c.buildAgent(ctx, &ready, p, agent, true)
 	if err != nil {
 		return nil, err
 	}
-
-	// Set the custom system prompt directly.
+	if err := ready.Wait(); err != nil {
+		return nil, err
+	}
+	all, err := c.buildTools(ctx, agent, true)
+	if err != nil {
+		return nil, err
+	}
+	result.SetTools(onlyAllowedTools(all, agent.AllowedTools))
 	if systemPrompt != "" {
-		// Use custom system prompt as-is. The plugin provides the full prompt.
 		result.SetSystemPrompt(systemPrompt)
-	} else {
-		// Build default task prompt asynchronously.
-		c.readyWg.Go(func() error {
-			taskP, err := taskPrompt(prompt.WithWorkingDir(c.cfg.WorkingDir()))
-			if err != nil {
-				return err
-			}
-			p, err := taskP.Build(ctx, large.Model.Provider(), large.Model.Model(), c.cfg)
-			if err != nil {
-				return err
-			}
-			result.SetSystemPrompt(p)
-			return nil
-		})
 	}
-
-	result.SetTools(subAgentTools)
-
 	return result, nil
 }
 
 // buildSubAgentTools builds the tool list for a sub-agent.
 func (c *coordinator) buildSubAgentTools(ctx context.Context, agent config.Agent) ([]fantasy.AgentTool, error) {
-	// Build all available tools.
-	var allTools []fantasy.AgentTool
-
-	// Get the model name for the agent.
-	modelName := ""
-	if modelCfg, ok := c.cfg.Config().Models[agent.Model]; ok {
-		if model := c.cfg.Config().GetModel(modelCfg.Provider, modelCfg.Model); model != nil {
-			modelName = model.Name
-		}
-	}
-
-	// Add core tools.
-	allTools = append(allTools,
-		tools.NewBashTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Options.Attribution, modelName),
-		tools.NewJobOutputTool(),
-		tools.NewJobKillTool(),
-		tools.NewDownloadTool(c.permissions, c.cfg.WorkingDir(), nil),
-		tools.NewEditTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
-		tools.NewMultiEditTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
-		tools.NewFetchTool(c.permissions, c.cfg.WorkingDir(), nil),
-		tools.NewGlobTool(c.cfg.WorkingDir(), c.cfg.Config().Tools.Glob),
-		tools.NewGrepTool(c.cfg.WorkingDir(), c.cfg.Config().Tools.Grep),
-		tools.NewLsTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Tools.Ls),
-		tools.NewSourcegraphTool(nil),
-		tools.NewTodosTool(c.sessions),
-		tools.NewViewTool(c.lspManager, c.permissions, c.filetracker, c.skillTracker, c.cfg.WorkingDir(), c.cfg.Config().Options.SkillsPaths...),
-		tools.NewWriteTool(c.lspManager, c.permissions, c.history, c.filetracker, c.cfg.WorkingDir()),
-	)
-
-	// Add LSP tools if user has configured LSPs or auto_lsp is enabled (nil or true).
-	if len(c.cfg.Config().LSP) > 0 || c.cfg.Config().Options.AutoLSP == nil || *c.cfg.Config().Options.AutoLSP {
-		allTools = append(allTools, tools.NewDiagnosticsTool(c.lspManager), tools.NewReferencesTool(c.lspManager), tools.NewLSPRestartTool(c.lspManager))
-	}
-
-	// Add plugin tools.
-	for _, name := range plugin.RegisteredTools() {
-		if c.pluginApp.IsPluginDisabled(name) {
-			continue
-		}
-		factory, ok := plugin.GetToolFactory(name)
-		if !ok {
-			continue
-		}
-		tool, err := factory(ctx, c.pluginApp)
-		if err != nil {
-			continue
-		}
-		allTools = append(allTools, tool)
-	}
-
-	// Filter to allowed tools only.
-	var filteredTools []fantasy.AgentTool
-	for _, tool := range allTools {
-		if slices.Contains(agent.AllowedTools, tool.Info().Name) {
-			filteredTools = append(filteredTools, tool)
-		}
-	}
-
-	// Add MCP tools.
-	for _, tool := range tools.GetMCPTools(c.permissions, c.cfg, c.cfg.WorkingDir()) {
-		if slices.Contains(agent.AllowedTools, tool.Info().Name) {
-			filteredTools = append(filteredTools, tool)
-		}
-	}
-
-	slices.SortFunc(filteredTools, func(a, b fantasy.AgentTool) int {
-		return strings.Compare(a.Info().Name, b.Info().Name)
-	})
-
-	return filteredTools, nil
+	return c.buildTools(ctx, agent, true)
 }

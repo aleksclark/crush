@@ -7,12 +7,13 @@ import (
 	"net/http"
 	"testing"
 
-	"charm.land/catwalk/pkg/catwalk"
+	"charm.land/catwalk/v3/pkg/catwalk"
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
 	"charm.land/fantasy/providers/bedrock"
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/charmbracelet/crush/internal/config"
+	"github.com/charmbracelet/crush/internal/discover"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -33,32 +34,34 @@ func (m *mockSessionAgent) BeginAccepted(sessionID string) *AcceptedRun {
 }
 
 func (m *mockSessionAgent) Model() Model                        { return m.model }
-func (m *mockSessionAgent) SetModels(large, small Model)        {}
 func (m *mockSessionAgent) SetTools(tools []fantasy.AgentTool)  {}
 func (m *mockSessionAgent) SetSystemPrompt(systemPrompt string) {}
 func (m *mockSessionAgent) Cancel(sessionID string) {
 	m.cancelled = append(m.cancelled, sessionID)
 }
 func (m *mockSessionAgent) CancelAll()                                  {}
-func (m *mockSessionAgent) IsSessionBusy(sessionID string) bool         { return false }
+func (m *mockSessionAgent) HasActiveTurn(sessionID string) bool         { return false }
+func (m *mockSessionAgent) HasPendingWork(sessionID string) bool        { return false }
 func (m *mockSessionAgent) IsBusy() bool                                { return false }
 func (m *mockSessionAgent) QueuedPrompts(sessionID string) int          { return 0 }
 func (m *mockSessionAgent) QueuedPromptsList(sessionID string) []string { return nil }
 func (m *mockSessionAgent) ClearQueue(sessionID string)                 {}
-func (m *mockSessionAgent) Summarize(context.Context, string, fantasy.ProviderOptions, func(context.Context, *fantasy.ProviderError) error) error {
+func (m *mockSessionAgent) AddNote(sessionID, text string)              {}
+func (m *mockSessionAgent) Summarize(context.Context, string, Model, fantasy.ProviderOptions, func(context.Context, *fantasy.ProviderError) error) error {
 	return nil
 }
 func (m *mockSessionAgent) GenerateTitle(context.Context, string, string) {}
 
 // newTestCoordinator creates a minimal coordinator for unit testing runSubAgent.
 func newTestCoordinator(t *testing.T, env fakeEnv, providerID string, providerCfg config.ProviderConfig) *coordinator {
-	cfg, err := config.Init(env.workingDir, "", false)
+	cfg, err := config.Init(t.Context(), env.workingDir, "", false)
 	require.NoError(t, err)
 	cfg.Config().Providers.Set(providerID, providerCfg)
 	return &coordinator{
-		cfg:      cfg,
-		sessions: env.sessions,
-		messages: env.messages,
+		cfg:         cfg,
+		sessions:    env.sessions,
+		messages:    env.messages,
+		permissions: env.permissions,
 	}
 }
 
@@ -86,15 +89,6 @@ func agentResultWithText(text string) *fantasy.AgentResult {
 			},
 		},
 	}
-}
-
-func TestCopilotResponsesModels(t *testing.T) {
-	t.Parallel()
-
-	for _, modelID := range []string{"gpt-6-astra", "grok-4.5", "grok-4.6"} {
-		assert.True(t, copilotResponsesModels[modelID], modelID)
-	}
-	assert.False(t, copilotResponsesModels["gpt-4.1"])
 }
 
 func TestRunSubAgent(t *testing.T) {
@@ -193,7 +187,33 @@ func TestRunSubAgent(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.True(t, resp.IsError)
-		assert.Equal(t, "Sub-agent completed but produced no text output.", resp.Content)
+		assert.Equal(t, "Subagent completed but produced no text output.", resp.Content)
+	})
+
+	t.Run("refused or truncated run says why it stopped", func(t *testing.T) {
+		narration := fantasy.ResponseContent{fantasy.TextContent{Text: "Now processes, network, and systemd state."}}
+		for _, tc := range []struct {
+			reason fantasy.FinishReason
+			want   string
+		}{
+			{fantasy.FinishReasonContentFilter, subAgentRefused},
+			{fantasy.FinishReasonLength, subAgentTruncated},
+		} {
+			resp := subAgentResponse(&fantasy.AgentResult{
+				Steps: []fantasy.StepResult{
+					{Response: fantasy.Response{Content: narration, FinishReason: fantasy.FinishReasonToolCalls}},
+					{Response: fantasy.Response{FinishReason: tc.reason}},
+				},
+				Response: fantasy.Response{Content: narration},
+			})
+			assert.True(t, resp.IsError, tc.reason)
+			assert.Equal(t, tc.want, resp.Content, "earlier narration must not pass for a report")
+		}
+
+		resp := subAgentResponse(&fantasy.AgentResult{
+			Steps: []fantasy.StepResult{{Response: fantasy.Response{Content: narration, FinishReason: fantasy.FinishReasonContentFilter}}},
+		})
+		assert.Equal(t, subAgentRefused+"\n\nIts last output before stopping:\n\n"+narration.Text(), resp.Content)
 	})
 
 	t.Run("empty result returns error response", func(t *testing.T) {
@@ -217,7 +237,7 @@ func TestRunSubAgent(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.True(t, resp.IsError)
-		assert.Equal(t, "Sub-agent completed but produced no text output.", resp.Content)
+		assert.Equal(t, "Subagent completed but produced no text output.", resp.Content)
 	})
 
 	t.Run("ModelCfg.MaxTokens overrides default", func(t *testing.T) {
@@ -326,33 +346,6 @@ func TestRunSubAgent(t *testing.T) {
 		assert.Equal(t, "Failed to generate response: provider request failed", resp.Content)
 	})
 
-	t.Run("session setup callback is invoked", func(t *testing.T) {
-		env := testEnv(t)
-		coord := newTestCoordinator(t, env, providerID, providerCfg)
-
-		parentSession, err := env.sessions.Create(t.Context(), "Parent")
-		require.NoError(t, err)
-
-		var setupCalledWith string
-		agent := newMockAgent(providerID, 4096, func(_ context.Context, _ SessionAgentCall) (*fantasy.AgentResult, error) {
-			return agentResultWithText("ok"), nil
-		})
-
-		_, err = coord.runSubAgent(t.Context(), subAgentParams{
-			Agent:          agent,
-			SessionID:      parentSession.ID,
-			AgentMessageID: "msg-1",
-			ToolCallID:     "call-1",
-			Prompt:         "test",
-			SessionTitle:   "Test",
-			SessionSetup: func(sessionID string) {
-				setupCalledWith = sessionID
-			},
-		})
-		require.NoError(t, err)
-		assert.NotEmpty(t, setupCalledWith, "SessionSetup should have been called")
-	})
-
 	t.Run("cost propagation to parent session", func(t *testing.T) {
 		env := testEnv(t)
 		coord := newTestCoordinator(t, env, providerID, providerCfg)
@@ -393,7 +386,7 @@ func TestRunSubAgent(t *testing.T) {
 func TestUpdateParentSessionCost(t *testing.T) {
 	t.Run("accumulates cost correctly", func(t *testing.T) {
 		env := testEnv(t)
-		cfg, err := config.Init(env.workingDir, "", false)
+		cfg, err := config.Init(t.Context(), env.workingDir, "", false)
 		require.NoError(t, err)
 		coord := &coordinator{cfg: cfg, sessions: env.sessions}
 
@@ -418,7 +411,7 @@ func TestUpdateParentSessionCost(t *testing.T) {
 
 	t.Run("accumulates multiple child costs", func(t *testing.T) {
 		env := testEnv(t)
-		cfg, err := config.Init(env.workingDir, "", false)
+		cfg, err := config.Init(t.Context(), env.workingDir, "", false)
 		require.NoError(t, err)
 		coord := &coordinator{cfg: cfg, sessions: env.sessions}
 
@@ -449,7 +442,7 @@ func TestUpdateParentSessionCost(t *testing.T) {
 
 	t.Run("child session not found", func(t *testing.T) {
 		env := testEnv(t)
-		cfg, err := config.Init(env.workingDir, "", false)
+		cfg, err := config.Init(t.Context(), env.workingDir, "", false)
 		require.NoError(t, err)
 		coord := &coordinator{cfg: cfg, sessions: env.sessions}
 
@@ -463,7 +456,7 @@ func TestUpdateParentSessionCost(t *testing.T) {
 
 	t.Run("parent session not found", func(t *testing.T) {
 		env := testEnv(t)
-		cfg, err := config.Init(env.workingDir, "", false)
+		cfg, err := config.Init(t.Context(), env.workingDir, "", false)
 		require.NoError(t, err)
 		coord := &coordinator{cfg: cfg, sessions: env.sessions}
 
@@ -479,7 +472,7 @@ func TestUpdateParentSessionCost(t *testing.T) {
 
 	t.Run("zero cost handled correctly", func(t *testing.T) {
 		env := testEnv(t)
-		cfg, err := config.Init(env.workingDir, "", false)
+		cfg, err := config.Init(t.Context(), env.workingDir, "", false)
 		require.NoError(t, err)
 		coord := &coordinator{cfg: cfg, sessions: env.sessions}
 
@@ -511,9 +504,11 @@ func TestGetProviderOptionsReasoningEffort(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			model := Model{
 				CatwalkCfg: catwalk.Model{
-					ID:              "claude-opus-4-7",
-					CanReason:       true,
-					ReasoningLevels: []string{"max"},
+					ID: "claude-opus-4-7",
+					Reasoning: catwalk.Reasoning{
+						Thinking:     catwalk.ThinkingToggleable,
+						EffortLevels: catwalk.NewEffortLevels("max"),
+					},
 				},
 				ModelCfg: config.SelectedModel{
 					Provider:        "test",
@@ -560,97 +555,48 @@ func TestIsUnauthorized(t *testing.T) {
 	})
 }
 
-func TestUsesAnthropicAdaptiveThinking(t *testing.T) {
-	cases := []struct {
-		model string
-		want  bool
-	}{
-		{"claude-opus-5", true},
-		{"claude-fable-5", true},
-		{"claude-sonnet-5", true},
-		{"claude-opus-4-8", true},
-		{"claude-opus-4-7", true},
-		{"claude-opus-4-6", true},
-		{"claude-sonnet-4-6", true},
-		{"claude-opus-4-5", false},
-		{"claude-sonnet-4-5", false},
-		{"claude-haiku-4-5", false},
-		{"claude-3-5-sonnet", false},
-		{"claude-opus-4", false},
-		{"claude-sonnet-4", false},
-		{"claude-opus-4-20250514", false},
-		{"minimax-m2", false},
-		{"", false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.model, func(t *testing.T) {
-			assert.Equal(t, tc.want, usesAnthropicAdaptiveThinking(tc.model), tc.model)
+func TestGetProviderOptionsReasoningEffortCustomProvider(t *testing.T) {
+	// Custom local providers (lmstudio, ollama, omlx, litellm, llamacpp)
+	// go through the OpenAI-compat client and must receive the selected
+	// reasoning effort like any other OpenAI-compatible provider.
+	for _, providerType := range discover.RegisteredProviderTypes() {
+		t.Run(providerType, func(t *testing.T) {
+			model := Model{
+				CatwalkCfg: catwalk.Model{
+					ID: "qwen/qwen3-8b",
+					Reasoning: catwalk.Reasoning{
+						Thinking:     catwalk.ThinkingToggleable,
+						EffortLevels: catwalk.NewEffortLevels("low", "medium", "high"),
+					},
+				},
+				ModelCfg: config.SelectedModel{
+					Provider:        "local",
+					Model:           "qwen/qwen3-8b",
+					ReasoningEffort: "high",
+				},
+			}
+			providerCfg := config.ProviderConfig{ID: "local", Type: catwalk.Type(providerType)}
+
+			opts := getProviderOptions(model, providerCfg)
+
+			raw, ok := opts[openaicompat.Name]
+			require.True(t, ok, "options should be keyed under openaicompat.Name for type %q", providerType)
+			parsed, ok := raw.(*openaicompat.ProviderOptions)
+			require.True(t, ok)
+			require.NotNil(t, parsed.ReasoningEffort)
+			assert.Equal(t, "high", string(*parsed.ReasoningEffort))
 		})
 	}
-}
-
-func TestGetProviderOptionsAnthropicAdaptiveThinkingForOpus5(t *testing.T) {
-	model := Model{
-		CatwalkCfg: catwalk.Model{
-			ID:              "claude-opus-5",
-			CanReason:       true,
-			ReasoningLevels: []string{"low", "medium", "high", "xhigh", "max"},
-		},
-		ModelCfg: config.SelectedModel{
-			Provider: "Frontier (Anthropic)",
-			Think:    true,
-		},
-	}
-	providerCfg := config.ProviderConfig{
-		ID:   "Frontier (Anthropic)",
-		Type: anthropic.Name,
-	}
-
-	opts := getProviderOptions(model, providerCfg)
-	raw, ok := opts[anthropic.Name]
-	require.True(t, ok)
-	parsed, ok := raw.(*anthropic.ProviderOptions)
-	require.True(t, ok)
-	require.NotNil(t, parsed.Effort)
-	assert.Equal(t, anthropic.EffortHigh, *parsed.Effort)
-	// Must NOT send the legacy budget thinking shape for Opus 5.
-	assert.Nil(t, parsed.Thinking)
-	require.NotNil(t, parsed.ThinkingDisplay)
-	assert.Equal(t, anthropic.ThinkingDisplaySummarized, *parsed.ThinkingDisplay)
-}
-
-func TestGetProviderOptionsAnthropicLegacyBudgetThinking(t *testing.T) {
-	model := Model{
-		CatwalkCfg: catwalk.Model{
-			ID:        "claude-sonnet-4-5",
-			CanReason: true,
-		},
-		ModelCfg: config.SelectedModel{
-			Provider: "anthropic",
-			Think:    true,
-		},
-	}
-	providerCfg := config.ProviderConfig{
-		ID:   "anthropic",
-		Type: anthropic.Name,
-	}
-
-	opts := getProviderOptions(model, providerCfg)
-	raw, ok := opts[anthropic.Name]
-	require.True(t, ok)
-	parsed, ok := raw.(*anthropic.ProviderOptions)
-	require.True(t, ok)
-	require.NotNil(t, parsed.Thinking)
-	assert.Equal(t, int64(2000), parsed.Thinking.BudgetTokens)
-	assert.Nil(t, parsed.Effort)
 }
 
 func TestGetProviderOptionsReasoningEffortFallback(t *testing.T) {
 	model := Model{
 		CatwalkCfg: catwalk.Model{
-			ID:              "glm-5.2",
-			CanReason:       true,
-			ReasoningLevels: []string{"high", "max"},
+			ID: "glm-5.2",
+			Reasoning: catwalk.Reasoning{
+				Thinking:     catwalk.ThinkingToggleable,
+				EffortLevels: catwalk.NewEffortLevels("high", "max"),
+			},
 		},
 		ModelCfg: config.SelectedModel{
 			Provider: "zai",
@@ -842,3 +788,120 @@ func TestCallTopK(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestCoordinatorSetMainAgent(t *testing.T) {
+	t.Run("switches current agent", func(t *testing.T) {
+		coder := &mockSessionAgent{}
+		plan := &mockSessionAgent{}
+		coord := &coordinator{
+			mainAgent:     coder,
+			mainAgentName: config.AgentCoder,
+			agents: map[string]SessionAgent{
+				config.AgentCoder: coder,
+				config.AgentPlan:  plan,
+			},
+		}
+
+		assert.Equal(t, config.AgentCoder, coord.MainAgent())
+		err := coord.SetMainAgent(config.AgentPlan)
+		require.NoError(t, err)
+		assert.Equal(t, config.AgentPlan, coord.MainAgent())
+		assert.Same(t, plan, coord.mainAgent)
+	})
+
+	t.Run("returns error for unknown agent", func(t *testing.T) {
+		coord := &coordinator{
+			agents: map[string]SessionAgent{
+				config.AgentCoder: &mockSessionAgent{},
+			},
+		}
+
+		err := coord.SetMainAgent("unknown")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, errMainAgentNotFound)
+	})
+}
+
+func TestUsesAnthropicAdaptiveThinking(t *testing.T) {
+	cases := []struct {
+		model string
+		want  bool
+	}{
+		{"claude-opus-5", true},
+		{"claude-fable-5", true},
+		{"claude-sonnet-5", true},
+		{"claude-opus-4-8", true},
+		{"claude-opus-4-7", true},
+		{"claude-opus-4-6", true},
+		{"claude-sonnet-4-6", true},
+		{"claude-opus-4-5", false},
+		{"claude-sonnet-4-5", false},
+		{"claude-haiku-4-5", false},
+		{"claude-3-5-sonnet", false},
+		{"claude-opus-4", false},
+		{"claude-sonnet-4", false},
+		{"claude-opus-4-20250514", false},
+		{"minimax-m2", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.model, func(t *testing.T) {
+			assert.Equal(t, tc.want, usesAnthropicAdaptiveThinking(tc.model), tc.model)
+		})
+	}
+}
+
+func TestGetProviderOptionsAnthropicAdaptiveThinkingForOpus5(t *testing.T) {
+	model := Model{
+		CatwalkCfg: catwalk.Model{
+			ID:        "claude-opus-5",
+			Reasoning: catwalk.Reasoning{Thinking: catwalk.ThinkingToggleable, EffortLevels: catwalk.NewEffortLevels("low", "medium", "high", "xhigh", "max")},
+		},
+		ModelCfg: config.SelectedModel{
+			Provider: "Frontier (Anthropic)",
+			Think:    true,
+		},
+	}
+	providerCfg := config.ProviderConfig{
+		ID:   "Frontier (Anthropic)",
+		Type: anthropic.Name,
+	}
+
+	opts := getProviderOptions(model, providerCfg)
+	raw, ok := opts[anthropic.Name]
+	require.True(t, ok)
+	parsed, ok := raw.(*anthropic.ProviderOptions)
+	require.True(t, ok)
+	require.NotNil(t, parsed.Effort)
+	assert.Equal(t, anthropic.EffortHigh, *parsed.Effort)
+	// Must NOT send the legacy budget thinking shape for Opus 5.
+	assert.Nil(t, parsed.Thinking)
+	require.NotNil(t, parsed.ThinkingDisplay)
+	assert.Equal(t, anthropic.ThinkingDisplaySummarized, *parsed.ThinkingDisplay)
+}
+
+func TestGetProviderOptionsAnthropicLegacyBudgetThinking(t *testing.T) {
+	model := Model{
+		CatwalkCfg: catwalk.Model{
+			ID:        "claude-sonnet-4-5",
+			Reasoning: catwalk.Reasoning{Thinking: catwalk.ThinkingToggleable},
+		},
+		ModelCfg: config.SelectedModel{
+			Provider: "anthropic",
+			Think:    true,
+		},
+	}
+	providerCfg := config.ProviderConfig{
+		ID:   "anthropic",
+		Type: anthropic.Name,
+	}
+
+	opts := getProviderOptions(model, providerCfg)
+	raw, ok := opts[anthropic.Name]
+	require.True(t, ok)
+	parsed, ok := raw.(*anthropic.ProviderOptions)
+	require.True(t, ok)
+	require.NotNil(t, parsed.Thinking)
+	assert.Equal(t, int64(2000), parsed.Thinking.BudgetTokens)
+	assert.Nil(t, parsed.Effort)
+}

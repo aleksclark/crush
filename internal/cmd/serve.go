@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"syscall"
 
 	"charm.land/log/v2"
 	"github.com/charmbracelet/crush/internal/event"
@@ -20,7 +21,7 @@ var serveCmd = &cobra.Command{
 
 Plugin hooks (such as the ACP server) are started automatically and the process
 stays alive waiting for incoming requests. All permission requests are
-auto-approved.
+auto-approved, but dangerous commands remain blocked by default.
 
 This is useful for running Crush as a background ACP agent that other tools
 can interact with over HTTP.`,
@@ -39,10 +40,14 @@ crush serve --model claude-sonnet-4-20250514
 		largeModel, _ := cmd.Flags().GetString("model")
 		smallModel, _ := cmd.Flags().GetString("small-model")
 
-		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, os.Kill)
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 
-		ws, cleanup, err := setupLocalWorkspace(cmd)
+		_, store, err := clientServerMode(cmd)
+		if err != nil {
+			return err
+		}
+		ws, cleanup, err := setupLocalWorkspace(cmd, store)
 		if err != nil {
 			return err
 		}
@@ -54,6 +59,9 @@ crush serve --model claude-sonnet-4-20250514
 			return fmt.Errorf("serve command requires a local workspace")
 		}
 		app := appWs.App()
+		if err := app.InitCoderAgentNonInteractive(ctx); err != nil {
+			return err
+		}
 
 		if !app.Config().IsConfigured() {
 			return fmt.Errorf("no providers configured - please run 'crush' to set up a provider interactively")
