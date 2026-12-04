@@ -44,6 +44,23 @@ func TestCommandPolicyLoadReadOnlyMount(t *testing.T) {
 	require.NoError(t, cmd.Flags().Set("command-policy", projected))
 	require.NoError(t, loadCommandPolicy(cmd, nil))
 	require.NotContains(t, commandpolicy.FromContext(cmd.Context()).DeniedCommands(), "curl")
+	// ACP launcher uses serve, not the detached internal server command.
+	launcher := &cobra.Command{Use: "crush", PersistentPreRunE: loadCommandPolicy}
+	launcher.PersistentFlags().String("command-policy", "", "")
+	launcher.PersistentFlags().Bool("debug", false, "")
+	serve := &cobra.Command{Use: "serve", RunE: func(cmd *cobra.Command, _ []string) error {
+		require.NotContains(t, commandpolicy.FromContext(cmd.Context()).DeniedCommands(), "curl")
+		return nil
+	}}
+	serve.Flags().Bool("verbose", false, "")
+	launcher.AddCommand(serve)
+	launcher.SetArgs([]string{"--command-policy", projected, "serve", "--debug", "--verbose"})
+	require.NoError(t, launcher.ExecuteContext(context.Background()))
+	daemon := &cobra.Command{Use: "server"}
+	daemon.SetContext(context.Background())
+	daemon.Flags().String("command-policy", projected, "")
+	require.ErrorContains(t, loadCommandPolicy(daemon, nil), "client/server mode is unsupported")
+
 	// Later file changes or child environment cannot replace the captured value.
 	require.NoError(t, os.WriteFile(path, []byte(`{"allowed_commands":["wget"]}`), 0o644))
 	t.Setenv("CRUSH_COMMAND_POLICY", path)
