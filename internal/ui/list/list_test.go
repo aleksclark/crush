@@ -864,10 +864,17 @@ func TestList_AtBottom_TallFirstVisibleItem(t *testing.T) {
 		l.ScrollToBottom()
 		require.True(t, l.AtBottom(), "gap=%d: at bottom after ScrollToBottom", gap)
 
+		// AtBottom intentionally tolerates two lines (introduced in #2049).
+		// Keep the tall-first-item regression, and test both tolerance edges.
+		for distance := 1; distance <= 2; distance++ {
+			l.ScrollBy(-1)
+			require.True(t, l.AtBottom(), "gap=%d: distance=%d is within two-line tolerance", gap, distance)
+		}
 		l.ScrollBy(-1)
-		require.False(t, l.AtBottom(), "gap=%d: not at bottom after scrolling up", gap)
-
+		require.False(t, l.AtBottom(), "gap=%d: three lines is outside tolerance", gap)
 		l.ScrollBy(1)
-		require.True(t, l.AtBottom(), "gap=%d: back at bottom after scrolling down", gap)
+		require.True(t, l.AtBottom(), "gap=%d: two lines is inside tolerance again", gap)
+		l.ScrollToBottom()
+		require.True(t, l.AtBottom(), "gap=%d: exactly at bottom", gap)
 	}
 }

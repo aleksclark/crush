@@ -4587,8 +4587,7 @@ func (m *UI) openCommandsDialog() tea.Cmd {
 
 	// Get plugin commands and app.
 	pluginCommands := plugin.RegisteredCommands()
-	var pluginApp *plugin.App
-	pluginApp = m.com.Workspace.PluginApp()
+	pluginApp := m.com.Workspace.PluginApp()
 
 	commands, err := dialog.NewCommands(m.com, sessionID, hasSession, hasTodos, hasQueue, m.customCommands, m.mcpPrompts, pluginCommands, pluginApp)
 	if err != nil {
@@ -4700,8 +4699,7 @@ func (m *UI) openPluginDialog(dialogID string) tea.Cmd {
 		return util.ReportError(fmt.Errorf("unknown plugin dialog: %s", dialogID))
 	}
 
-	var pluginApp *plugin.App
-	pluginApp = m.com.Workspace.PluginApp()
+	pluginApp := m.com.Workspace.PluginApp()
 
 	pluginDialog, err := factory(pluginApp)
 	if err != nil {

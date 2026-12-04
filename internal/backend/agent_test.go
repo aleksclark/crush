@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/crush/internal/app"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/proto"
+	"github.com/charmbracelet/crush/plugin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -162,3 +163,5 @@ func TestSendMessage_SuccessIncrementsRunWG(t *testing.T) {
 		t.Fatal("runWG.Wait did not complete after the run returned")
 	}
 }
+
+func (c *blockingCoordinator) PluginApp() *plugin.App { return nil }
