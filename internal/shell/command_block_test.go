@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -292,10 +293,10 @@ func TestCommandsBlocker(t *testing.T) {
 			shouldBlock: false,
 		},
 		{
-			name:        "case sensitive matching",
+			name:        "platform case matching",
 			banned:      []string{"curl"},
 			input:       []string{"CURL", "https://example.com"},
-			shouldBlock: false,
+			shouldBlock: runtime.GOOS == "windows",
 		},
 	}
 

@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/crush/internal/app"
 	"github.com/charmbracelet/crush/internal/message"
 	"github.com/charmbracelet/crush/internal/proto"
+	"github.com/charmbracelet/crush/plugin"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -161,3 +162,5 @@ func TestRunAgent_CancellationPublishesNoErrorTerminal(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 }
+
+func (c *errorCoordinator) PluginApp() *plugin.App { return nil }

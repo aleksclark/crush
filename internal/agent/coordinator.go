@@ -25,6 +25,7 @@ import (
 	"github.com/charmbracelet/crush/internal/agent/prompt"
 	"github.com/charmbracelet/crush/internal/agent/tools"
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
+	"github.com/charmbracelet/crush/internal/commandpolicy"
 	"github.com/charmbracelet/crush/internal/config"
 	"github.com/charmbracelet/crush/internal/db"
 	"github.com/charmbracelet/crush/internal/discover"
@@ -142,19 +143,20 @@ type Coordinator interface {
 }
 
 type coordinator struct {
-	cfg         *config.ConfigStore
-	sessions    session.Service
-	messages    message.Service
-	permissions permission.Service
-	questions   question.Service
-	history     history.Service
-	filetracker filetracker.Service
-	lspManager  *lsp.Manager
-	dbConn      *sql.DB
-	dbQueries   *db.Queries
-	notify      pubsub.Publisher[notify.Notification]
-	runComplete pubsub.Publisher[notify.RunComplete]
-	interactive bool
+	commandPolicy commandpolicy.Policy
+	cfg           *config.ConfigStore
+	sessions      session.Service
+	messages      message.Service
+	permissions   permission.Service
+	questions     question.Service
+	history       history.Service
+	filetracker   filetracker.Service
+	lspManager    *lsp.Manager
+	dbConn        *sql.DB
+	dbQueries     *db.Queries
+	notify        pubsub.Publisher[notify.Notification]
+	runComplete   pubsub.Publisher[notify.RunComplete]
+	interactive   bool
 
 	currentAgent SessionAgent
 	agents       map[string]SessionAgent
@@ -208,23 +210,24 @@ func NewCoordinator(ctx context.Context, opts CoordinatorOptions) (Coordinator, 
 	skillTracker := skills.NewTracker(activeSkills)
 
 	c := &coordinator{
-		cfg:          opts.Config,
-		sessions:     opts.Sessions,
-		messages:     opts.Messages,
-		permissions:  opts.Permissions,
-		questions:    opts.Questions,
-		history:      opts.History,
-		filetracker:  opts.FileTracker,
-		lspManager:   opts.LSPManager,
-		dbConn:       opts.DBConn,
-		dbQueries:    opts.DBQueries,
-		notify:       opts.Notify,
-		runComplete:  opts.RunComplete,
-		agents:       make(map[string]SessionAgent),
-		allSkills:    allSkills,
-		activeSkills: activeSkills,
-		skillTracker: skillTracker,
-		interactive:  opts.Interactive,
+		cfg:           opts.Config,
+		commandPolicy: commandpolicy.FromContext(ctx),
+		sessions:      opts.Sessions,
+		messages:      opts.Messages,
+		permissions:   opts.Permissions,
+		questions:     opts.Questions,
+		history:       opts.History,
+		filetracker:   opts.FileTracker,
+		lspManager:    opts.LSPManager,
+		dbConn:        opts.DBConn,
+		dbQueries:     opts.DBQueries,
+		notify:        opts.Notify,
+		runComplete:   opts.RunComplete,
+		agents:        make(map[string]SessionAgent),
+		allSkills:     allSkills,
+		activeSkills:  activeSkills,
+		skillTracker:  skillTracker,
+		interactive:   opts.Interactive,
 	}
 
 	// Initialize plugin hooks.
@@ -892,7 +895,7 @@ func (c *coordinator) buildTools(ctx context.Context, agent config.Agent, isSubA
 
 	allTools = append(
 		allTools,
-		tools.NewBashTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Options.Attribution, modelID),
+		tools.NewBashTool(c.permissions, c.cfg.WorkingDir(), c.cfg.Config().Options.Attribution, modelID, c.commandPolicy),
 		tools.NewCrushInfoTool(c.cfg, c.lspManager, c.allSkills, c.activeSkills, c.skillTracker),
 		tools.NewCrushLogsTool(logFile),
 		tools.NewJobOutputTool(),
